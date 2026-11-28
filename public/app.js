@@ -1,0 +1,712 @@
+'use strict';
+const $ = s => document.querySelector(s);
+const esc = v => String(v ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+const store = {
+  get(k) { try { return localStorage.getItem(k); } catch { return null; } },
+  set(k, v) { try { localStorage.setItem(k, v); } catch {} }
+};
+let me = null, products = [], tab = 'dashboard', cart = new Map(), search = '', installEvent = null, stopCamera = null, snoozed = '', recRange = null;
+let pendingScan = new URLSearchParams(location.search).get('p');
+const money = c => esc(Docs.fmt(me.shop, c));
+const boss = () => me.user.role === 'boss';
+const lead = () => me.user.role !== 'worker';
+const uid = () => Date.now().toString(36) + Math.random().toString(36).slice(2, 10);
+
+function setTheme(t) {
+  document.documentElement.dataset.theme = t; store.set('mat-theme', t);
+  $('meta[name=theme-color]').content = { white: '#ffffff', black: '#000000', blue: '#0b2350' }[t] || '#ffffff';
+}
+setTheme(['white', 'black', 'blue'].includes(store.get('mat-theme')) ? store.get('mat-theme') : 'white');
+const themeSelect = () => `<select data-theme-pick aria-label="Background colour">${['white', 'black', 'blue'].map(t =>
+  `<option value="${t}" ${document.documentElement.dataset.theme === t ? 'selected' : ''}>${t[0].toUpperCase() + t.slice(1)}</option>`).join('')}</select>`;
+document.addEventListener('change', e => { if (e.target.matches('[data-theme-pick]')) setTheme(e.target.value); });
+
+function toast(msg, bad) {
+  $('#toast').innerHTML = `<div class="${bad ? 'bad' : ''}">${esc(msg)}</div>`;
+  clearTimeout(toast.t); toast.t = setTimeout(() => $('#toast').innerHTML = '', bad ? 5000 : 2800);
+}
+function connectionStatus() {
+  const box = $('#connection-status');
+  if (!box) return;
+  const offline = !navigator.onLine;
+  box.hidden = !offline;
+  box.className = offline ? 'offline' : '';
+  box.textContent = offline ? 'You are offline. The app remains available, but sign-in, sales, and saving changes need a connection to your MAT Records server.' : '';
+}
+async function api(url, method = 'GET', body) {
+  let res;
+  try {
+    res = await fetch(url, { method, headers: body ? { 'Content-Type': 'application/json' } : {}, body: body ? JSON.stringify(body) : undefined });
+  } catch { connectionStatus(); throw new Error('No connection to the server. Your unsaved changes have not been recorded. Reconnect and try again.'); }
+  const data = await res.json().catch(() => ({ error: 'The server sent an unreadable reply' }));
+  if (!res.ok) {
+    if (data.code === 'signin' && me) { me = null; cart.clear(); closeModal(); showAuth('login'); }
+    throw Object.assign(new Error(data.error || 'Request failed'), { code: data.code });
+  }
+  return data;
+}
+// Runs an action, shows any error, and blocks double taps.
+async function run(fn, button) {
+  if (button) button.disabled = true;
+  try { await fn(); } catch (e) { toast(e.message, true); }
+  finally { if (button) button.disabled = false; }
+}
+const on = (sel, fn, root = document) => root.querySelectorAll(sel).forEach(el => el.onclick = () => run(() => fn(el), el));
+function onSubmit(form, fn) {
+  form.onsubmit = e => { e.preventDefault(); run(() => fn(Object.fromEntries(new FormData(form)), form), form.querySelector('[type=submit]')); };
+}
+const field = (label, name, attrs = '', value = '') => `<label>${label}<input name="${name}" value="${esc(value)}" ${attrs}></label>`;
+const pinAttrs = 'type="password" inputmode="numeric" pattern="\\d{6}" maxlength="6" autocomplete="off"';
+const passAttrs = 'type="password" minlength="8" autocomplete="new-password"';
+
+function modal(title, html) {
+  closeModal();
+  $('#modal').innerHTML = `<div class="back"><div class="box" role="dialog" aria-modal="true" aria-label="${esc(title)}">
+    <div class="row between"><h2>${esc(title)}</h2><button data-close>Close</button></div>${html}</div></div>`;
+  $('[data-close]').onclick = closeModal;
+  return $('#modal .box');
+}
+function closeModal() { if (stopCamera) { stopCamera(); stopCamera = null; } $('#modal').innerHTML = ''; }
+const modalOpen = () => !!$('#modal').firstChild;
+
+/* ---------- photos ---------- */
+function loadImage(file) {
+  return new Promise((ok, no) => {
+    const img = new Image(), url = URL.createObjectURL(file);
+    img.onload = () => { URL.revokeObjectURL(url); ok(img); };
+    img.onerror = () => { URL.revokeObjectURL(url); no(new Error('That picture could not be opened')); };
+    img.src = url;
+  });
+}
+function draw(img, max) {
+  const k = Math.min(1, max / Math.max(img.width, img.height));
+  const c = document.createElement('canvas'); c.width = Math.round(img.width * k); c.height = Math.round(img.height * k);
+  c.getContext('2d').drawImage(img, 0, 0, c.width, c.height); return c;
+}
+const photoField = label => `<label>${label} <span class="muted">(optional)</span><input type="file" accept="image/*" capture="environment" data-photo></label><img class="preview" data-preview hidden alt="Chosen photo">`;
+function bindPhoto(root) {
+  const state = { data: null, busy: Promise.resolve() };
+  const input = root.querySelector('[data-photo]');
+  input.onchange = () => state.busy = run(async () => {
+    state.data = null;
+    if (!input.files[0]) return;
+    state.data = draw(await loadImage(input.files[0]), 900).toDataURL('image/jpeg', .75);
+    const p = root.querySelector('[data-preview]'); p.src = state.data; p.hidden = false;
+  });
+  return state;
+}
+
+/* ---------- sign in, register, recover ---------- */
+function showAuth(mode) {
+  const tz = Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC';
+  const forms = {
+    login: `${field('Business email (boss) or shop code (staff)', 'shop', 'required autocapitalize="none"', store.get('mat-shop') || '')}
+      ${field('Username <span class="muted">(staff only. Boss: leave empty)</span>', 'username', 'autocapitalize="none" autocomplete="username"')}
+      ${field('Password', 'password', 'type="password" required autocomplete="current-password"')}
+      <button class="primary" type="submit">Sign in</button> <button type="button" class="link" data-mode="recover">Forgot password?</button>`,
+    register: `<p class="muted small">This creates the <b>boss</b> account. The boss then signs up managers and workers.</p>
+      ${field('Business name', 'name', 'required')}${field('Business email', 'email', 'type="email" required')}
+      <div class="two">${field('Business phone <span class="muted">(prints on documents)</span>', 'phone', 'type="tel"')}${field('Shop address / location <span class="muted">(prints on documents)</span>', 'address')}</div>
+      ${field('Your name', 'ownerName', 'required')}
+      ${field('Password (8 or more characters)', 'password', passAttrs + ' required')}
+      ${field('Type the password again', 'password2', passAttrs + ' required')}
+      ${field('6-digit recovery PIN (keep it secret)', 'pin', pinAttrs + ' required')}
+      <div class="two">${field('Closing time', 'closingTime', 'type="time" required', '20:00')}${field('Currency symbol or code', 'currency', 'required maxlength="6"', '$')}</div>
+      ${field('Time zone', 'timezone', 'required', tz)}
+      <button class="primary" type="submit">Create my shop</button>`,
+    recover: `<h2>Reset password</h2><p class="muted small">For the boss and managers. Workers: ask the boss.</p>
+      ${field('Business email or shop code', 'shop', 'required autocapitalize="none"', store.get('mat-shop') || '')}
+      ${field('Username <span class="muted">(managers only. Boss: leave empty)</span>', 'username', 'autocapitalize="none"')}
+      ${field('6-digit recovery PIN', 'pin', pinAttrs + ' required')}
+      ${field('New password', 'password', passAttrs + ' required')}
+      <button class="primary" type="submit">Change password</button> <button type="button" class="link" data-mode="login">Back to sign in</button>`
+  };
+  $('#app').innerHTML = `<div class="auth"><div class="row between"><div class="brand"><img src="/icon-192.png" alt="">MAT Records</div>${themeSelect()}</div>
+    <p class="muted" style="margin-top:1rem">Prices, sales, receipts and daily records for your shop.</p>
+    <div class="tabs"><button data-mode="login" class="${mode === 'login' ? 'primary' : ''}">Sign in</button><button data-mode="register" class="${mode === 'register' ? 'primary' : ''}">Register a business</button></div>
+    <form class="card">${forms[mode]}</form>${installButton()}</div>`;
+  on('[data-mode]', el => showAuth(el.dataset.mode));
+  bindInstall();
+  onSubmit($('#app form'), async v => {
+    if (mode === 'register') {
+      if (v.password !== v.password2) throw new Error('The two passwords do not match');
+      const { shopCode } = await api('/api/register', 'POST', v);
+      store.set('mat-shop', v.email);
+      await boot();
+      modal('Your shop is ready', `<p>Your shop registration code:</p><p class="code">${esc(shopCode)}</p>
+        <p>Managers and workers type this code to sign in. Go to <b>Staff</b> to sign them up. You can find the code there again.</p>`);
+    } else if (mode === 'login') {
+      await api('/api/login', 'POST', v); store.set('mat-shop', v.shop); await boot();
+    } else {
+      await api('/api/recover', 'POST', v); showAuth('login'); toast('Password changed. Sign in with the new one.');
+    }
+  });
+}
+
+/* ---------- app shell ---------- */
+async function boot() {
+  try { me = await api('/api/me'); }
+  catch (e) {
+    me = null;
+    if (e.code === 'signin') return showAuth('login');
+    $('#app').innerHTML = `<div class="center"><p>${esc(e.message)}</p><button class="primary" id="retry">Try again</button></div>`;
+    $('#retry').onclick = boot; return;
+  }
+  tab = 'dashboard'; cart.clear(); search = ''; recRange = null; snoozed = '';
+  products = await api('/api/products');
+  closeModal(); shell(); await go('dashboard');
+  if (pendingScan) { const code = pendingScan; pendingScan = null; history.replaceState(null, '', '/'); found(code); }
+  else checkDayEnd();
+}
+function shell() {
+  const tabs = [['dashboard', 'Home'], ['sell', 'New sale'], ['open', 'Invoices & pending'], ['receipts', 'Receipts'], ['products', 'Products'], ...(lead() ? [['customers', 'Customers']] : []),
+    ...(boss() ? [['records', 'Records 🔒'], ['staff', 'Staff'], ['settings', 'Settings']] : []), ['account', 'My account']]
+    .filter(t => (t[0] !== 'products' || lead()) && (!me.shop.locked || boss() || ['dashboard', 'account'].includes(t[0])));
+  $('#app').innerHTML = `<header><div class="inner"><div class="row between">
+      <div class="brand"><img src="/icon-192.png" alt=""><div><div>MAT Records</div><div class="small muted">${esc(me.shop.name)} · ${esc(me.user.name)} <span class="badge">${esc(me.user.role)}</span></div></div></div>
+      <div class="row">${themeSelect()}<button id="logout">Sign out</button></div></div>
+    <nav>${tabs.map(([k, n]) => `<button data-tab="${k}">${n}</button>`).join('')}</nav></div></header><main></main><div id="cartbar"></div>`;
+  on('[data-tab]', el => go(el.dataset.tab));
+  on('#logout', async () => { await api('/api/logout', 'POST', {}); me = null; cart.clear(); showAuth('login'); });
+}
+async function go(name) {
+  if (tab === 'records' && name !== 'records' && boss()) await api('/api/lock', 'POST', {});
+  tab = name;
+  document.querySelectorAll('[data-tab]').forEach(b => b.classList.toggle('on', b.dataset.tab === name));
+  $('main').innerHTML = '<p class="muted">Loading…</p>';
+  $('#cartbar').innerHTML = '';
+  await ({ dashboard: viewDashboard, sell: viewSell, open: viewOpen, receipts: () => viewDocuments('sale'), products: viewProducts, customers: viewCustomers, records: viewRecords, staff: viewStaff, settings: viewSettings, account: viewAccount })[name]();
+}
+
+/* ---------- role-aware operational dashboard ---------- */
+async function viewDashboard() {
+  const d = await api('/api/dashboard');
+  if (me.shop.locked && !boss()) {
+    $('main').innerHTML = `<div class="store-locked"><span aria-hidden="true">Locked</span><h1>Store locked by the boss</h1><p>You are signed in to ${esc(me.shop.name)}, but all store actions are temporarily disabled.</p><p class="muted">You can sign out or wait for the boss to open the store again.</p></div>`;
+    return;
+  }
+  const greeting = new Date().getHours() < 12 ? 'Good morning' : new Date().getHours() < 18 ? 'Good afternoon' : 'Good evening';
+  const action = (id, label, primary) => `<button ${primary ? 'class="primary"' : ''} data-go="${id}">${label}</button>`;
+  const stat = (label, value, detail = '') => `<div class="stat"><span class="small muted">${label}</span><b>${value}</b>${detail ? `<span class="small muted">${detail}</span>` : ''}</div>`;
+  const low = d.lowStock.slice(0, 5).map(p => `<div class="line"><div class="grow"><b>${esc(p.name)}</b><div class="small muted">${esc(p.category || 'Uncategorised')}</div></div><span class="low">${p.stock === 0 ? 'Out of stock' : `${p.stock} left`}</span></div>`).join('') || '<p class="muted">Stock levels look healthy.</p>';
+  const recent = d.recent.map(t => `<div class="line"><div class="grow"><b>${esc(t.no)}</b><div class="small muted">${esc(t.items.map(i => `${i.qty} × ${i.name}`).join(', '))} · ${esc(Docs.when(me.shop, t.at))}</div></div><div class="right"><b>${money(t.total)}</b><button class="link" data-doc="${t.id}">Receipt</button></div></div>`).join('') || '<p class="muted">No completed sales for this business day yet.</p>';
+  const activity = d.activity.map(a => `<div class="line"><div class="grow">${esc(a.action)}<div class="small muted">${esc(a.by)} · ${esc(Docs.when(me.shop, a.at))}</div></div></div>`).join('') || '<p class="muted">Activity will appear here as the team works.</p>';
+  const top = d.topProducts.map(p => `<div class="line"><div class="grow"><b>${esc(p.name)}</b><div class="small muted">${p.quantity} sold</div></div><b>${money(p.total)}</b></div>`).join('') || '<p class="muted">No product sales to rank yet.</p>';
+  $('main').innerHTML = `<section class="welcome"><div><p class="eyebrow">${esc(me.shop.name)}</p><h1>${greeting}, ${esc(me.user.name)}</h1><p class="muted">Your business is <span class="badge status-${d.status === 'OPEN' ? 'open' : 'review'}">${esc(d.status)}</span> · ${esc(d.today)}</p></div><div class="row">${action('sell', 'New sale', true)}${action('products', 'Products')}</div></section>
+    <div class="stats">${stat("Today's sales", money(d.salesTotal), `${d.transactions} transaction${d.transactions === 1 ? '' : 's'}`)}${stat('Items sold', d.itemsSold, 'Completed sales only')}${stat('Products', d.productCount, `${d.lowStock.length} need attention`)}${stat(lead() ? 'Customers' : 'Team members', lead() ? d.customerCount : d.staffCount, d.pendingCount ? `${d.pendingCount} pending` : 'No pending work')}</div>
+    <div class="dashboard-grid"><section class="card"><div class="row between"><h2>Quick actions</h2><span class="small muted">Get work done faster</span></div><div class="quick-actions">${action('sell', 'New sale / receipt', true)}${action('open', 'Create invoice')}${action('receipts', 'Receipts')}${lead() ? action('products', 'Add product') : ''}${boss() ? action('records', 'View records') : action('account', 'My account')}</div></section>
+      <section class="card"><div class="row between"><h2>Low stock</h2>${lead() ? action('products', 'Manage') : ''}</div>${low}</section>
+      <section class="card"><div class="row between"><h2>Recent sales</h2>${boss() ? action('records', 'All records') : ''}</div>${recent}</section>
+      <section class="card"><h2>Top products today</h2>${top}</section>
+      <section class="card"><h2>Recent activity</h2>${activity}</section></div>`;
+  on('[data-go]', el => go(el.dataset.go));
+  on('[data-doc]', el => showDocument(d.recent.find(t => t.id === el.dataset.doc)));
+}
+
+/* ---------- selling ---------- */
+const picture = p => p.photo ? `<img class="pic" src="/photos/${esc(p.photo)}" alt="${esc(p.name)}" loading="lazy">` : `<div class="pic" aria-hidden="true">${esc(p.name.slice(0, 2).toUpperCase())}</div>`;
+const stockText = p => p.stock === null ? '' : `<span class="small ${p.stock <= (Number.isInteger(p.minStock) ? p.minStock : 5) ? 'low' : 'muted'}">${p.stock === 0 ? 'Out of stock' : p.stock + ' in stock'}${p.minStock !== undefined ? ` · alert at ${p.minStock}` : ''}</span>`;
+const matches = p => !search || [p.name, p.code, p.sku, p.category, p.brand, p.description, p.barcode].join(' ').toLowerCase().includes(search.toLowerCase());
+
+async function viewSell() {
+  products = await api('/api/products');
+  $('main').innerHTML = `<div class="row"><input class="grow" id="search" type="search" placeholder="Search name, SKU, code or barcode" aria-label="Search products" style="margin:0"><button class="primary" id="scan">Scan QR</button></div><div class="grid" id="grid"></div>`;
+  const box = $('#search'); box.value = search;
+  box.oninput = () => { search = box.value; sellGrid(); };
+  // A USB or Bluetooth scanner types the code and presses Enter.
+  box.onkeydown = e => { if (e.key === 'Enter' && box.value.trim() && lookup(box.value)) { const v = box.value; box.value = search = ''; sellGrid(); found(v); } };
+  on('#scan', scanner);
+  sellGrid(); cartBar();
+}
+function sellGrid() {
+  const list = products.filter(matches);
+  $('#grid').innerHTML = list.map(p => `<div class="product">${picture(p)}<h3>${esc(p.name)}</h3><div class="price">${money(p.price)}</div>${stockText(p)}
+    <div class="row" style="margin-top:auto"><button data-add="${p.id}" class="primary">Add</button><button data-view="${p.id}">Open</button></div></div>`).join('') ||
+    `<p class="muted">${products.length ? 'No product matches your search.' : lead() ? 'No products yet. Open the Products tab to add your first one.' : 'No products yet. Ask the boss to add them.'}</p>`;
+  on('[data-add]', el => addToCart(el.dataset.add), $('#grid'));
+  on('[data-view]', el => productActions(products.find(p => p.id === el.dataset.view)), $('#grid'));
+}
+function addToCart(pid, qty = 1) { cart.set(pid, (cart.get(pid) || 0) + qty); cartBar(); toast('Added to cart'); }
+const cartTotal = () => [...cart].reduce((a, [pid, q]) => a + (products.find(p => p.id === pid)?.price || 0) * q, 0);
+function cartBar() {
+  const n = [...cart.values()].reduce((a, b) => a + b, 0);
+  if (tab !== 'sell') return;
+  $('#cartbar').innerHTML = n ? `<div class="cartbar"><button class="primary" id="opencart">Cart: ${n} item${n > 1 ? 's' : ''} · ${money(cartTotal())}</button></div>` : '';
+  on('#opencart', openCart);
+}
+function openCart() {
+  if (!cart.size) { closeModal(); return cartBar(); }
+  const discountOk = boss() || (me.user.role === 'manager' && me.shop.managerCanDiscount);
+  const m = modal('Cart', `${[...cart].map(([pid, q]) => { const p = products.find(x => x.id === pid); return `<div class="line"><div class="grow"><b>${esc(p.name)}</b><div class="small muted">${money(p.price)} each</div></div>
+      <input type="number" min="1" value="${q}" data-qty="${pid}" aria-label="Quantity of ${esc(p.name)}"><button class="danger" data-remove="${pid}">Remove</button></div>`; }).join('')}
+    <p class="price" style="margin:.8rem 0">Subtotal: <span id="sub">${money(cartTotal())}</span></p>
+    <form><div class="two">${field('Customer name <span class="muted">(optional)</span>', 'customer')}${field('Customer phone or email <span class="muted">(optional)</span>', 'customerContact')}
+      <label>Payment type<select name="payment">${['Cash', 'Card', 'Bank transfer', 'Mobile money', 'Other'].map(x => `<option>${x}</option>`).join('')}</select></label>
+      ${field('Invoice due date <span class="muted">(invoices only)</span>', 'due', 'type="date"')}
+      ${discountOk ? field('Discount amount', 'discount', 'type="number" step="0.01" min="0"') : ''}</div>
+    ${field('Note <span class="muted">(optional)</span>', 'note')}${photoField('Photo of the goods sold')}
+    ${me.shop.taxRate ? `<p class="small muted">Tax of ${esc(me.shop.taxRate)}% is added at the end.</p>` : ''}
+    <div class="row"><button class="primary grow" data-type="sale">Sold</button><button class="grow" data-type="process">In process</button><button class="grow" data-type="invoice">Create invoice</button></div></form>`);
+  m.querySelectorAll('[data-qty]').forEach(i => i.onchange = () => { cart.set(i.dataset.qty, Math.max(1, Math.floor(+i.value) || 1)); i.value = cart.get(i.dataset.qty); $('#sub').textContent = Docs.fmt(me.shop, cartTotal()); cartBar(); });
+  on('[data-remove]', el => { cart.delete(el.dataset.remove); cartBar(); openCart(); }, m);
+  const photo = bindPhoto(m);
+  const form = m.querySelector('form'); form.onsubmit = e => e.preventDefault();
+  let requestId = uid(), sending = false;
+  on('[data-type]', async el => {
+    if (sending) return; sending = true;
+    try {
+      await photo.busy;
+      const v = Object.fromEntries(new FormData(form));
+      const t = await api('/api/txns', 'POST', { ...v, type: el.dataset.type, requestId: requestId + el.dataset.type, photoData: photo.data, items: [...cart].map(([productId, qty]) => ({ productId, qty })) });
+      cart.clear(); await go('sell'); showDocument(t);
+    } finally { sending = false; }
+  }, m);
+}
+function productActions(p) {
+  const m = modal(p.name, `${p.photo ? `<img class="preview" src="/photos/${esc(p.photo)}" alt="${esc(p.name)}">` : ''}
+    <p class="price" style="font-size:2rem">${money(p.price)}</p><p class="muted small">Code ${esc(p.code)}</p>${stockText(p)}
+    <label style="margin-top:.8rem">Quantity<input id="qty" type="number" min="1" value="1"></label>${photoField('Photo of the item')}
+    <div class="row"><button class="primary grow" data-act="sale">Sold</button><button class="grow" data-act="process">In process</button><button class="grow" data-act="check">Checking price</button></div>
+    <button class="link" id="tocart">Add to cart (to sell with other items or make an invoice)</button>`);
+  const photo = bindPhoto(m), requestId = uid();
+  const qty = () => Math.max(1, Math.floor(+m.querySelector('#qty').value) || 1);
+  let sending = false;
+  on('[data-act]', async el => {
+    if (sending) return; sending = true;
+    try {
+      await photo.busy;
+      const type = el.dataset.act;
+      const t = await api('/api/txns', 'POST', { type, requestId: requestId + type, photoData: photo.data, items: [{ productId: p.id, qty: qty() }] });
+      closeModal(); if (tab === 'sell') await go('sell');
+      if (type === 'check') toast(`Price check saved: ${p.name} is ${Docs.fmt(me.shop, p.price)}`); else showDocument(t);
+    } finally { sending = false; }
+  }, m);
+  on('#tocart', () => { addToCart(p.id, qty()); closeModal(); }, m);
+}
+function showDocument(t) {
+  const canvas = Docs.transaction(me.shop, t);
+  const title = { sale: 'Sale saved', invoice: 'Invoice created', process: 'Saved as in process', check: 'Price check' }[t.type];
+  docModal(boss() && tab === 'records' ? t.no : title, canvas, `${me.shop.name}-${t.no}`.replace(/[^\w-]+/g, '_'));
+}
+function docModal(title, canvas, file) {
+  const url = canvas.toDataURL('image/png');
+  const m = modal(title, `<div class="row"><button class="primary" id="doprint">Print</button><button id="dopng">Save as picture</button><button id="dopdf">Save as PDF</button></div><img class="docimg" src="${url}" alt="${esc(title)} document">`);
+  on('#doprint', () => printHtml(`<img src="${url}" alt="">`), m);
+  on('#dopng', () => new Promise(ok => canvas.toBlob(b => { Docs.download(b, file + '.png'); ok(); })), m);
+  on('#dopdf', () => Docs.download(Docs.pdfBlob(canvas), file + '.pdf'), m);
+}
+function showStaffAccessCard(staff, password, reset) {
+  const canvas = Docs.staffAccessCard(me.shop, { ...staff, password, loginUrl: location.origin + '/' });
+  const file = `${me.shop.name}-${staff.username}-staff-access-card`.replace(/[^\w-]+/g, '_');
+  docModal(`${password ? (reset ? 'Updated' : 'New') : 'Staff'} access card: ${staff.name}`, canvas, file);
+}
+async function printHtml(html) {
+  $('#print').innerHTML = html;
+  await Promise.all([...$('#print').querySelectorAll('img')].map(i => i.decode().catch(() => {})));
+  window.print();
+}
+
+/* ---------- QR scanning ---------- */
+function lookup(raw) {
+  let v = String(raw).trim();
+  try { v = new URL(v).searchParams.get('p') || v; } catch {}
+  return products.find(p => p.code === v.toUpperCase() || (p.barcode && p.barcode === v));
+}
+function found(raw) {
+  const p = lookup(raw);
+  if (p) productActions(p); else toast('No product in this shop has that code', true);
+}
+function readQr(canvas) {
+  const d = canvas.getContext('2d').getImageData(0, 0, canvas.width, canvas.height);
+  return jsQR(d.data, d.width, d.height)?.data;
+}
+async function scanner() {
+  const m = modal('Scan product', `<video playsinline muted></video><p class="small muted" id="camnote">Point the camera at the QR label.</p>
+    <label>Or take a picture of the QR label<input type="file" accept="image/*" capture="environment" id="qrfile"></label>
+    <form class="row"><input class="grow" name="code" placeholder="Or type the product code" aria-label="Product code" required style="margin:0"><button type="submit">Find</button></form>`);
+  onSubmit(m.querySelector('form'), v => found(v.code));
+  m.querySelector('#qrfile').onchange = e => run(async () => {
+    if (!e.target.files[0]) return;
+    const img = await loadImage(e.target.files[0]);
+    const value = readQr(draw(img, 1200)) || readQr(draw(img, 600));
+    if (!value) throw new Error('No QR code seen. Move closer and try again.');
+    found(value);
+  });
+  const video = m.querySelector('video');
+  let stream, alive = true;
+  stopCamera = () => { alive = false; stream?.getTracks().forEach(t => t.stop()); };
+  try {
+    const s = await navigator.mediaDevices.getUserMedia({ video: { facingMode: 'environment' } });
+    if (!alive) return s.getTracks().forEach(t => t.stop());
+    stream = s; video.srcObject = s; await video.play();
+    const frame = () => {
+      if (!alive) return;
+      if (video.videoWidth) {
+        const k = Math.min(1, 800 / video.videoWidth), c = document.createElement('canvas');
+        c.width = video.videoWidth * k; c.height = video.videoHeight * k;
+        c.getContext('2d').drawImage(video, 0, 0, c.width, c.height);
+        const value = readQr(c); if (value) return found(value);
+      }
+      setTimeout(frame, 200);
+    };
+    frame();
+  } catch {
+    if (!alive) return;
+    video.hidden = true;
+    m.querySelector('#camnote').textContent = 'Live camera is not available here (it needs permission and a secure https address). Use one of the options below.';
+  }
+}
+
+/* ---------- pending orders and unpaid invoices ---------- */
+async function viewOpen() {
+  const list = await api('/api/open');
+  $('main').innerHTML = `<div class="row between"><div><h1>Invoices & pending work</h1><p class="muted">Create an invoice here. When it is paid, stock is updated and a receipt is created.</p></div><div class="row"><button class="primary" id="newinvoice">Create invoice</button><button id="invoicehistory">Invoice history</button></div></div><div style="margin-top:1rem">${list.map(t => `<div class="card">
+    <div class="row between"><b>${esc(t.no)}</b><span class="badge">${esc(t.status)}</span></div>
+    <p>${t.items.map(i => `${i.qty} × ${esc(i.name)}`).join(', ')}</p>
+    <p class="price">${money(t.total)}</p><p class="small muted">${esc(Docs.when(me.shop, t.at))} · ${esc(t.by)}${t.customer ? ' · for ' + esc(t.customer) : ''}</p>
+    <div class="row"><button class="primary" data-done="${t.id}">${t.type === 'invoice' ? 'Mark as paid' : 'Sold'}</button><button data-doc="${t.id}">View / print</button>${lead() ? `<button class="danger" data-cancel="${t.id}">Cancel</button>` : ''}</div></div>`).join('') || '<p class="muted">Nothing is waiting.</p>'}</div>`;
+  on('[data-doc]', el => showDocument(list.find(t => t.id === el.dataset.doc)));
+  on('#newinvoice', () => createDocument('invoice'));
+  on('#invoicehistory', () => viewDocuments('invoice'));
+  on('[data-done]', el => {
+    const m = modal('Confirm payment', `<form><label>Payment type<select name="payment">${['Cash', 'Card', 'Bank transfer', 'Mobile money', 'Other'].map(x => `<option>${x}</option>`).join('')}</select></label><button type="submit" class="primary">Save as sold</button></form>`);
+    onSubmit(m.querySelector('form'), async v => { const sale = await api(`/api/open/${el.dataset.done}/complete`, 'POST', v); await go('open'); showDocument(sale); });
+  });
+  on('[data-cancel]', async el => { if (confirm('Cancel this order or invoice?')) { await api(`/api/open/${el.dataset.cancel}/cancel`, 'POST', {}); await go('open'); } });
+}
+
+/* ---------- receipts and invoices ---------- */
+async function viewDocuments(type) {
+  const list = await api(`/api/documents?type=${type}`);
+  const isReceipt = type === 'sale';
+  $('main').innerHTML = `<div class="row between"><div><h1>${isReceipt ? 'Receipts' : 'Invoices'}</h1><p class="muted">${isReceipt ? 'Completed sales with printable/downloadable receipts.' : 'Invoices created by your team.'}</p></div><div class="row"><button class="primary" id="newdocument">Create ${isReceipt ? 'receipt' : 'invoice'}</button><button id="otherdocument">${isReceipt ? 'Scan product' : 'Pending invoices'}</button></div></div>
+    <div style="margin-top:1rem">${list.map(t => `<div class="card"><div class="row between"><div><b>${esc(t.no)}</b><div class="small muted">${esc(Docs.when(me.shop, t.at))} · ${esc(t.by)}${t.customer ? ` · ${esc(t.customer)}` : ''}</div></div><div class="right"><span class="badge">${esc(t.status)}</span><b>${money(t.total)}</b></div></div><p class="small">${t.items.map(i => `${i.qty} × ${esc(i.name)}`).join(', ')}</p>${t.voidReason ? `<p class="low small">Voided: ${esc(t.voidReason)}</p>` : ''}<div class="row"><button data-doc="${t.id}">Open / print / download</button>${boss() && isReceipt && t.status === 'completed' ? `<button class="danger" data-void-document="${t.id}">Delete receipt</button>` : ''}${boss() && !isReceipt && t.status === 'unpaid' ? `<button class="danger" data-cancel-invoice="${t.id}">Delete invoice</button>` : ''}</div></div>`).join('') || `<div class="card"><p class="muted">No ${isReceipt ? 'receipts' : 'invoices'} yet.</p></div>`}</div>`;
+  on('#newdocument', () => createDocument(isReceipt ? 'sale' : 'invoice'));
+  on('#otherdocument', () => isReceipt ? scanner() : go('open'));
+  on('[data-doc]', el => showDocument(list.find(t => t.id === el.dataset.doc)));
+  on('[data-void-document]', el => voidReceipt(list.find(t => t.id === el.dataset.voidDocument)));
+  on('[data-cancel-invoice]', el => cancelInvoice(list.find(t => t.id === el.dataset.cancelInvoice)));
+}
+
+function voidReceipt(receipt) {
+  if (!confirm(`Delete receipt ${receipt.no}? It will be safely voided, remain in the protected audit trail, and tracked stock will be returned.`)) return;
+  const perform = async () => {
+    const reason = prompt('Reason for deleting / voiding this receipt:');
+    if (!reason?.trim()) return;
+    await api(`/api/records/${receipt.id}/void`, 'POST', { reason });
+    await go('receipts'); toast('Receipt voided and retained in the audit trail');
+  };
+  run(async () => {
+    try { await perform(); }
+    catch (e) { if (e.code !== 'locked') throw e; askPassword(perform, 'Confirm your boss password to void this receipt.'); }
+  });
+}
+function cancelInvoice(invoice) {
+  if (!confirm(`Delete invoice ${invoice.no}? It will be cancelled and kept in the audit trail.`)) return;
+  run(async () => { await api(`/api/open/${invoice.id}/cancel`, 'POST', {}); await viewDocuments('invoice'); toast('Invoice cancelled and retained in the audit trail'); });
+}
+
+// Creates a receipt or invoice in a modal that belongs to its own page. The
+// server still supplies prices and validates stock, so this screen cannot
+// tamper with an official price or complete duplicate transactions.
+async function createDocument(type) {
+  products = await api('/api/products');
+  const title = type === 'sale' ? 'Create receipt' : 'Create invoice';
+  return createDocumentBuilder(type, title);
+  const productRows = products.map(p => `<div class="line"><label class="grow"><input type="checkbox" data-product="${p.id}"> <b>${esc(p.name)}</b><span class="small muted"> · ${money(p.price)} · ${p.stock === null ? 'stock not tracked' : `${p.stock} in stock`}</span></label><input data-quantity="${p.id}" type="number" min="1" max="100000" value="1" aria-label="Quantity of ${esc(p.name)}"></div>`).join('') || '<p class="muted">No products are available. Add a product first.</p>';
+  const m = modal(title, `<p class="muted">Select products, then save. ${type === 'sale' ? 'A receipt will be created immediately.' : 'The invoice remains pending until it is marked as paid.'}</p><form><div class="card compact-list">${productRows}</div><div class="two">${field('Customer name <span class="muted">(optional)</span>', 'customer')}${field('Customer phone or email <span class="muted">(optional)</span>', 'customerContact')}${type === 'sale' ? `<label>Payment type<select name="payment">${['Cash', 'Card', 'Bank transfer', 'Mobile money', 'Other'].map(x => `<option>${x}</option>`).join('')}</select></label>` : field('Payment due date <span class="muted">(optional)</span>', 'due', 'type="date"')}</div>${field('Note <span class="muted">(optional)</span>', 'note')}<button class="primary" type="submit">${type === 'sale' ? 'Create receipt' : 'Create invoice'}</button></form>`);
+  onSubmit(m.querySelector('form'), async values => {
+    const items = [...m.querySelectorAll('[data-product]:checked')].map(check => ({ productId: check.dataset.product, qty: Math.max(1, Math.floor(Number(m.querySelector(`[data-quantity="${check.dataset.product}"]`).value) || 1)) }));
+    if (!items.length) throw new Error('Select at least one product');
+    const transaction = await api('/api/txns', 'POST', { ...values, type, items, requestId: uid() });
+    closeModal(); await go(type === 'sale' ? 'receipts' : 'open'); showDocument(transaction);
+  });
+}
+
+function createDocumentBuilder(type, title) {
+  const m = modal(title, `<form class="document-builder"><p class="muted">${type === 'sale' ? 'Create a receipt directly from this page.' : 'Create an invoice directly from this page; it stays pending until marked paid.'}</p>
+    <section class="builder-section"><div class="section-title"><span>1</span><div><b>Add items</b><p>Search your products, or add a custom item when it is not in your catalogue.</p></div></div><label class="search-field"><span class="sr-only">Find a product</span><input id="document-product-search" type="search" autocomplete="off" placeholder="Start typing a product name..."></label><div id="document-search-results" class="search-results"></div><button type="button" id="add-custom-document-item">+ Add custom item and price</button><p class="small muted">Custom items do not change product stock.</p><div id="document-items" class="document-items"></div></section>
+    <section class="builder-section"><div class="section-title"><span>2</span><div><b>Customer and payment</b><p>Customer details are optional and saved with the document.</p></div></div><div class="two">${field('Customer name <span class="muted">(optional)</span>', 'customer')}${field('Customer phone or email <span class="muted">(optional)</span>', 'customerContact')}${type === 'sale' ? `<label>Payment type<select name="payment">${['Cash', 'Card', 'Bank transfer', 'Mobile money', 'Other'].map(x => `<option>${x}</option>`).join('')}</select></label>` : field('Payment due date <span class="muted">(optional)</span>', 'due', 'type="date"')}</div></section>
+    <section class="builder-section"><div class="section-title"><span>3</span><div><b>Review and create</b><p>Catalogue prices stay protected; custom items use the price entered above.</p></div></div>${field('Note <span class="muted">(optional)</span>', 'note')}<div class="document-total"><span>Total</span><b id="document-total">${money(0)}</b></div><button class="primary" type="submit">${type === 'sale' ? 'Create receipt' : 'Create invoice'}</button></section></form>`);
+  const selected = new Map(), search = m.querySelector('#document-product-search'), results = m.querySelector('#document-search-results'), itemsBox = m.querySelector('#document-items'), total = m.querySelector('#document-total');
+  const canSetPrice = boss() || (me.user.role === 'manager' && me.shop.managerCanPrice);
+  const find = raw => products.filter(p => [p.name, p.sku, p.code, p.barcode, p.category].join(' ').toLowerCase().includes(String(raw).toLowerCase())).slice(0, 6);
+  const renderItems = () => {
+    itemsBox.innerHTML = [...selected.entries()].map(([productId, line]) => {
+      if (line.custom) return `<div class="document-item"><div class="grow"><label class="document-custom-name">Item name<input data-document-name="${productId}" maxlength="100" value="${esc(line.name)}" aria-label="Custom item name"></label><span>Custom item - stock is not changed</span></div><input data-document-qty="${productId}" type="number" min="1" max="100000" value="${line.qty}" aria-label="Quantity of custom item"><label class="document-price">Price<input data-document-price="${productId}" type="number" min="0" step="0.01" value="${(line.price / 100).toFixed(2)}" aria-label="Price for ${esc(line.name || 'custom item')}"></label><button class="danger" type="button" data-document-remove="${productId}">Remove</button></div>`;
+      const p = products.find(x => x.id === productId);
+      return `<div class="document-item"><div class="grow"><b>${esc(p.name)}</b><span>Catalogue: ${money(p.price)}${p.stock === null ? '' : ` - ${p.stock} in stock`}</span></div><input data-document-qty="${p.id}" type="number" min="1" max="100000" value="${line.qty}" aria-label="Quantity of ${esc(p.name)}">${canSetPrice ? `<label class="document-price">Price<input data-document-price="${p.id}" type="number" min="0" step="0.01" value="${(line.price / 100).toFixed(2)}" aria-label="Selling price for ${esc(p.name)}"></label>` : `<b class="line-price">${money(line.price)}</b>`}<button class="danger" type="button" data-document-remove="${p.id}">Remove</button></div>`;
+    }).join('') || '<p class="empty-items">No products added yet.</p>';
+    total.textContent = Docs.fmt(me.shop, [...selected.values()].reduce((sum, line) => sum + line.price * line.qty, 0));
+    itemsBox.querySelectorAll('[data-document-qty]').forEach(input => input.onchange = () => { const line = selected.get(input.dataset.documentQty); line.qty = Math.max(1, Math.floor(Number(input.value) || 1)); renderItems(); });
+    itemsBox.querySelectorAll('[data-document-price]').forEach(input => input.onchange = () => { const line = selected.get(input.dataset.documentPrice); line.price = Math.max(0, Math.round(Number(input.value) * 100) || 0); renderItems(); });
+    itemsBox.querySelectorAll('[data-document-name]').forEach(input => input.onchange = () => { const line = selected.get(input.dataset.documentName); line.name = input.value.trim(); renderItems(); });
+    itemsBox.querySelectorAll('[data-document-remove]').forEach(button => button.onclick = () => { selected.delete(button.dataset.documentRemove); renderItems(); });
+  };
+  const renderResults = () => {
+    const matches = find(search.value.trim());
+    results.innerHTML = !search.value.trim() ? '<p class="small muted">Search your product catalogue to add an item.</p>' : matches.map(p => `<button type="button" class="search-result" data-document-add="${p.id}"><span><b>${esc(p.name)}</b><small>${esc(p.sku || p.code)}${p.stock === null ? '' : ` - ${p.stock} in stock`}</small></span><b>${money(p.price)}</b></button>`).join('') || '<p class="small muted">No matching product. Add it first in Products.</p>';
+    results.querySelectorAll('[data-document-add]').forEach(button => button.onclick = () => { const id = button.dataset.documentAdd, product = products.find(p => p.id === id), line = selected.get(id); selected.set(id, line ? { ...line, qty: line.qty + 1 } : { qty: 1, price: product.price }); search.value = ''; renderResults(); renderItems(); search.focus(); });
+  };
+  search.oninput = renderResults;
+  search.onkeydown = event => { if (event.key === 'Enter') { event.preventDefault(); const first = find(search.value.trim())[0]; if (first) { const line = selected.get(first.id); selected.set(first.id, line ? { ...line, qty: line.qty + 1 } : { qty: 1, price: first.price }); search.value = ''; renderResults(); renderItems(); } } };
+  renderResults(); renderItems();
+  on('#add-custom-document-item', () => { selected.set('custom-' + uid(), { custom: true, name: '', qty: 1, price: 0 }); renderItems(); });
+  onSubmit(m.querySelector('form'), async values => {
+    const items = [...selected.entries()].map(([productId, line]) => line.custom ? ({ name: line.name, qty: line.qty, price: (line.price / 100).toFixed(2) }) : ({ productId, qty: line.qty, ...(canSetPrice ? { price: (line.price / 100).toFixed(2) } : {}) }));
+    if (!items.length) throw new Error('Add at least one product or custom item');
+    const transaction = await api('/api/txns', 'POST', { ...values, type, items, requestId: uid() });
+    closeModal(); await go(type === 'sale' ? 'receipts' : 'open'); showDocument(transaction);
+  });
+}
+
+/* ---------- products and QR labels ---------- */
+async function viewProducts() {
+  products = await api('/api/products');
+  const canAdd = boss() || me.shop.managerCanAdd;
+  $('main').innerHTML = `<div class="row between"><h1>Products</h1><div class="row">${products.length ? '<button id="export-products">Export CSV</button><button id="alllabels">Print all QR labels</button>' : ''}${canAdd ? '<button id="import-products">Import CSV</button><button class="primary" id="newp">Add product</button>' : ''}</div></div>
+    <div class="grid">${products.map(p => `<div class="product">${picture(p)}<h3>${esc(p.name)}</h3><div class="price">${money(p.price)}</div><span class="small muted">${p.sku ? `SKU ${esc(p.sku)} · ` : ''}Code ${esc(p.code)}</span>${stockText(p)}
+      <div class="row" style="margin-top:auto"><button data-edit="${p.id}">Edit</button><button data-qr="${p.id}">QR label</button>${lead() ? `<button data-history="${p.id}">Stock</button>` : ''}</div></div>`).join('') || '<p class="muted">No products yet.</p>'}</div>`;
+  on('#newp', () => productForm());
+  on('#import-products', importProducts);
+  on('#export-products', exportProducts);
+  on('[data-edit]', el => productForm(products.find(p => p.id === el.dataset.edit)));
+  on('[data-qr]', el => labels([products.find(p => p.id === el.dataset.qr)]));
+  on('[data-history]', el => inventoryHistory(products.find(p => p.id === el.dataset.history)));
+  on('#alllabels', () => labels(products));
+}
+function exportProducts() {
+  const cell = value => `"${String(value ?? '').replace(/"/g, '""')}"`;
+  const rows = [['name', 'sku', 'price', 'costPrice', 'stock', 'minStock', 'category', 'brand', 'description', 'barcode'], ...products.map(p => [p.name, p.sku, (p.price / 100).toFixed(2), boss() ? ((p.costPrice || 0) / 100).toFixed(2) : '', p.stock ?? '', p.minStock ?? 5, p.category, p.brand, p.description, p.barcode])];
+  Docs.download(new Blob(['\uFEFF' + rows.map(row => row.map(cell).join(',')).join('\r\n')], { type: 'text/csv' }), 'mat-records-products.csv');
+}
+function importProducts() {
+  const m = modal('Import products from CSV', `<p class="muted">Use columns: name, sku, price, costPrice, stock, minStock, category, brand, description, barcode. Every row is checked before anything is imported.</p><form><label>CSV file<input name="file" type="file" accept=".csv,text/csv" required></label><button class="primary" type="submit">Validate and import</button></form>`);
+  onSubmit(m.querySelector('form'), async () => {
+    const file = m.querySelector('[name=file]').files[0]; if (!file) throw new Error('Choose a CSV file');
+    const textCsv = await file.text(); const lines = textCsv.replace(/^\uFEFF/, '').split(/\r?\n/).filter(line => line.trim());
+    const parse = line => { const out=[]; let value='', quoted=false; for(let i=0;i<line.length;i++){const ch=line[i];if(ch==='"'){if(quoted&&line[i+1]==='"'){value+='"';i++;}else quoted=!quoted;}else if(ch===','&&!quoted){out.push(value.trim());value='';}else value+=ch;}out.push(value.trim());return out; };
+    const headers = parse(lines.shift()).map(h => h.toLowerCase());
+    if (!headers.includes('name') || !headers.includes('price')) throw new Error('CSV needs at least name and price columns');
+    const rows = lines.map(line => { const values=parse(line), row={}; headers.forEach((h,i)=>row[h]=values[i] ?? ''); return row; });
+    const result = await api('/api/products/import', 'POST', { rows }); closeModal(); await go('products'); toast(`${result.created.length} products imported`);
+  });
+}
+function productForm(p) {
+  const priceLocked = p && !boss() && !me.shop.managerCanPrice;
+  const m = modal(p ? 'Edit product' : 'Add product', `<form>${field('Product name', 'name', 'required', p?.name)}
+    <div class="two">${field(`Price (${esc(me.shop.currency)})${priceLocked ? ' · boss only' : ''}`, 'price', `type="number" step="0.01" min="0" required ${priceLocked ? 'readonly' : ''}`, p ? (p.price / 100).toFixed(2) : '')}
+    ${field('Stock <span class="muted">(empty = do not count)</span>', 'stock', 'type="number" min="0" step="1"', p?.stock ?? '')}
+    ${field('Category <span class="muted">(optional)</span>', 'category', '', p?.category)}${field('Maker\'s barcode <span class="muted">(optional)</span>', 'barcode', '', p?.barcode)}</div>
+    <div class="two">${field('SKU <span class="muted">(optional)</span>', 'sku', '', p?.sku)}${field('Brand <span class="muted">(optional)</span>', 'brand', '', p?.brand)}${field('Low-stock alert at', 'minStock', 'type="number" min="0" step="1"', p?.minStock ?? 5)}${boss() ? field(`Cost price (${esc(me.shop.currency)})`, 'costPrice', 'type="number" step="0.01" min="0"', p ? ((p.costPrice || 0) / 100).toFixed(2) : '') : ''}</div>
+    <label>Description <span class="muted">(optional)</span><textarea name="description" maxlength="500" rows="3">${esc(p?.description || '')}</textarea></label>
+    ${photoField('Product photo')}${p?.photo ? '<label><input type="checkbox" name="removePhoto">Remove current photo</label>' : ''}
+    <div class="row between"><button class="primary" type="submit">Save product</button>${p && boss() ? '<button type="button" class="danger" id="delp">Delete product</button>' : ''}</div></form>`);
+  const photo = bindPhoto(m);
+  onSubmit(m.querySelector('form'), async v => {
+    await photo.busy;
+    const saved = await api(p ? `/api/products/${p.id}` : '/api/products', p ? 'PUT' : 'POST', { ...v, removePhoto: !!v.removePhoto, photoData: photo.data });
+    closeModal(); await go('products'); if (!p) labels([saved]); else toast('Product saved');
+  });
+  on('#delp', async () => { if (confirm(`Delete "${p.name}"? Past records stay.`)) { await api(`/api/products/${p.id}`, 'DELETE', {}); closeModal(); cart.delete(p.id); await go('products'); } }, m);
+}
+function labels(list) {
+  const html = (p) => `<div class="label">${Docs.qrSvg(`${location.origin}/?p=${p.code}`)}<b>${esc(p.name)}</b><br>${money(p.price)}<br>${esc(p.code)}</div>`;
+  const m = modal('QR labels', `<label>Copies of each label<input id="copies" type="number" min="1" max="100" value="1"></label>
+    <p class="small muted">The price on a printed label does not update. Reprint the label after a price change. Scanning always shows the current price.</p>
+    <div class="row"><button class="primary" id="printlabels">Print labels</button></div><div class="labels" style="margin-top:.8rem">${list.map(html).join('')}</div>`);
+  on('#printlabels', () => {
+    const n = Math.min(100, Math.max(1, Math.floor(+$('#copies').value) || 1));
+    return printHtml(`<div class="labels">${list.map(p => html(p).repeat(n)).join('')}</div>`);
+  }, m);
+}
+
+/* ---------- customer book and stock audit ---------- */
+async function viewCustomers() {
+  const customers = await api('/api/customers');
+  const card = c => `<div class="card"><div class="row between"><div><b>${esc(c.name)}</b><div class="small muted">${esc(c.phone || c.email || 'No contact saved')}</div></div><div class="right"><b>${money(c.totalSpent)}</b><span class="small muted">${c.salesCount} purchase${c.salesCount === 1 ? '' : 's'}</span></div></div>${c.notes ? `<p class="small muted">${esc(c.notes)}</p>` : ''}<div class="row"><button data-edit-customer="${c.id}">Edit</button>${boss() ? `<button class="danger" data-delete-customer="${c.id}">Delete customer</button>` : ''}</div></div>`;
+  $('main').innerHTML = `<div class="row between"><div><h1>Customers</h1><p class="muted">Customer contact details and real purchase totals from completed sales.</p></div><button class="primary" id="newcustomer">Add customer</button></div><div style="margin-top:1rem">${customers.map(card).join('') || '<div class="card"><p class="muted">No customers yet. A customer is also saved when their name is added to a sale.</p></div>'}</div>`;
+  on('#newcustomer', () => customerForm());
+  on('[data-edit-customer]', el => customerForm(customers.find(c => c.id === el.dataset.editCustomer)));
+  on('[data-delete-customer]', el => {
+    const customer = customers.find(c => c.id === el.dataset.deleteCustomer);
+    if (confirm(`Delete customer ${customer.name}? Their previous sales stay in the records.`)) run(async () => { await api(`/api/customers/${customer.id}`, 'DELETE', {}); await go('customers'); toast('Customer archived'); });
+  });
+}
+function customerForm(customer) {
+  const m = modal(customer ? 'Edit customer' : 'Add customer', `<form>${field('Customer name', 'name', 'required', customer?.name)}<div class="two">${field('Phone', 'phone', '', customer?.phone)}${field('Email', 'email', 'type="email"', customer?.email)}</div>${field('Address', 'address', '', customer?.address)}<label>Notes <span class="muted">(optional)</span><textarea name="notes" maxlength="400" rows="3">${esc(customer?.notes || '')}</textarea></label><button class="primary" type="submit">Save customer</button></form>`);
+  onSubmit(m.querySelector('form'), async values => { await api(customer ? `/api/customers/${customer.id}` : '/api/customers', customer ? 'PUT' : 'POST', values); closeModal(); await go('customers'); toast('Customer saved'); });
+}
+async function inventoryHistory(product) {
+  const items = await api(`/api/inventory?productId=${encodeURIComponent(product.id)}`);
+  const rows = items.map(m => `<tr><td>${esc(Docs.when(me.shop, m.at))}</td><td>${esc(m.reason)}</td><td class="num ${m.change < 0 ? 'low' : ''}">${m.change > 0 ? '+' : ''}${m.change}</td><td class="num">${m.after}</td><td>${esc(m.by)}</td></tr>`).join('') || '<tr><td colspan="5" class="muted">No tracked movement yet. New sales and stock adjustments will appear here.</td></tr>';
+  const canAdjust = boss() || me.shop.managerCanAdd;
+  const m = modal(`Stock history: ${product.name}`, `<p class="muted">Current stock: ${product.stock === null ? 'Not tracked' : product.stock}</p>${canAdjust && product.stock !== null ? `<form class="stock-adjust"><div class="two">${field('Adjustment (+ add / - remove)', 'change', 'type="number" step="1" required')}${field('Reason', 'reason', 'required maxlength="120"')}</div><button class="primary" type="submit">Save stock adjustment</button></form>` : ''}<div class="scroll"><table><tr><th>When</th><th>Reason</th><th class="num">Change</th><th class="num">After</th><th>By</th></tr>${rows}</table></div>`);
+  const form = m.querySelector('form'); if (form) onSubmit(form, async values => { await api(`/api/products/${product.id}/adjust-stock`, 'POST', values); closeModal(); await go('products'); toast('Stock adjusted and recorded'); });
+}
+
+/* ---------- boss: records ---------- */
+function askPassword(then, intro = 'Enter your boss password to open the records.') {
+  const m = modal('Records are locked', `<p>${esc(intro)}</p><form>${field('Password', 'password', 'type="password" required autocomplete="current-password"')}<button type="submit" class="primary">Open records</button></form>`);
+  onSubmit(m.querySelector('form'), async v => { await api('/api/unlock', 'POST', v); closeModal(); await then(); });
+}
+async function checkDayEnd() {
+  if (!me || !boss() || modalOpen()) return;
+  const days = me.pendingDays, key = days.join();
+  if (!days.length || key === snoozed) return;
+  snoozed = key; // Ask once. The banner in Records keeps it available.
+  const label = days.length === 1 ? days[0] : `${days.length} days (${days[0]} to ${days[days.length - 1]})`;
+  if (window.Notification?.permission === 'granted') { try { new Notification('MAT Records: closing report ready', { body: label }); } catch {} }
+  askPassword(async () => { recRange = { from: days[0], to: days[days.length - 1], review: days }; await go('records'); }, `The shop has closed. Your report for ${label} is ready. Enter your password to see it.`);
+}
+setInterval(async () => {
+  if (!me || !boss() || modalOpen() || document.hidden) return;
+  try { me = await api('/api/me'); await checkDayEnd(); } catch {}
+}, 30000);
+document.addEventListener('visibilitychange', () => {
+  if (!document.hidden && me && boss() && !modalOpen()) run(async () => { me = await api('/api/me'); await checkDayEnd(); });
+});
+
+async function viewRecords() {
+  me = await api('/api/me');
+  recRange = recRange || { from: me.today, to: me.today };
+  let r;
+  try { r = await api(`/api/records?from=${recRange.from}&to=${recRange.to}`); }
+  catch (e) {
+    if (e.code !== 'locked') throw e;
+    $('main').innerHTML = '<div class="center"><h1>🔒 Boss records</h1><p class="muted">Protected by your password.</p><p style="margin-top:1rem"><button class="primary" id="unlock">Unlock</button></p></div>';
+    on('#unlock', () => askPassword(() => go('records'))); return askPassword(() => go('records'));
+  }
+  const table = (title, list, unit) => `<div class="card"><h2>${title}</h2><div class="scroll"><table><tr><th>Name</th><th class="num">${unit}</th><th class="num">Money</th></tr>${list.map(x => `<tr><td>${esc(x.name)}</td><td class="num">${x.count}</td><td class="num">${money(x.total)}</td></tr>`).join('') || '<tr><td colspan="3" class="muted">No sales</td></tr>'}</table></div></div>`;
+  const due = (recRange.review || []).filter(d => me.pendingDays.includes(d));
+  $('main').innerHTML = `<div class="row between"><h1>Records</h1><button id="lock">Lock now</button></div>
+    ${due.length ? `<div class="card"><b>Closing report: ${esc(due.join(', '))}</b><p><button class="primary" id="reviewed">I have reviewed it</button></p></div>`
+      : me.pendingDays.length ? `<div class="card"><b>${me.pendingDays.length} closing report(s) waiting</b><p><button class="primary" id="showdue">Show them</button></p></div>` : ''}
+    <form class="card"><div class="two">${field('From', 'from', 'type="date" required', recRange.from)}${field('To', 'to', 'type="date" required', recRange.to)}</div><div class="row"><button type="submit" class="primary">Show</button><button type="button" id="today">Today</button></div></form>
+    <div class="stats">${[['Money from sales', money(r.total)], ['Sales', r.saleCount], ['Items sold', r.itemCount], ['Discounts', money(r.discounts)], ['Tax', money(r.tax)], ['Voided', r.voided], ['Price checks', r.checks]].map(([a, b]) => `<div class="stat"><span class="small muted">${a}</span><b>${b}</b></div>`).join('')}</div>
+    <div class="row" style="margin-bottom:1rem"><button id="repdoc">Print / save report</button><button id="csv">Spreadsheet (CSV)</button><button id="backup">Download backup</button></div>
+    ${table('By staff', r.byStaff, 'Sales')}${table('Products sold', r.byProduct, 'Quantity')}${table('By payment type', r.byPayment, 'Sales')}
+    <div class="card"><h2>Every entry</h2><div class="scroll"><table><tr><th>No. / time</th><th>Who</th><th>Items</th><th class="num">Total</th><th></th></tr>${r.txns.map(t => `<tr>
+      <td><b>${esc(t.no)}</b><br><span class="small muted">${esc(Docs.when(me.shop, t.at))}</span><br><span class="badge">${esc(t.status)}</span></td><td>${esc(t.by)}<br><span class="small muted">${esc(t.role)}</span></td>
+      <td>${t.items.map(i => `${i.qty} × ${esc(i.name)}`).join('<br>')}${t.photo ? `<br><button class="link" data-pic="${esc(t.photo)}">View photo</button>` : ''}${t.voidReason ? `<br><span class="low small">${esc(t.voidReason)}</span>` : ''}</td>
+      <td class="num">${money(t.total)}</td><td><button data-doc="${t.id}">Open</button>${t.type === 'sale' && t.status === 'completed' ? ` <button class="danger" data-void="${t.id}">Void</button>` : ''}</td></tr>`).join('') || '<tr><td colspan="5" class="muted">No entries for these dates</td></tr>'}</table></div></div>
+    <div class="card"><h2>Changes and account activity</h2>${r.activity.map(a => `<div class="line"><div class="grow">${esc(a.action)}<div class="small muted">${esc(a.by)} (${esc(a.role)}) · ${esc(Docs.when(me.shop, a.at))}</div></div></div>`).join('') || '<p class="muted">Nothing changed in these dates.</p>'}</div>`;
+  onSubmit($('main form'), async v => { recRange = v; await go('records'); });
+  on('#today', async () => { recRange = null; await go('records'); });
+  on('#lock', async () => { await api('/api/lock', 'POST', {}); await go('sell'); });
+  on('#showdue', async () => { const d = me.pendingDays; recRange = { from: d[0], to: d[d.length - 1], review: d }; await go('records'); });
+  // The password may have timed out, so ask again when needed.
+  const guarded = fn => async el => { try { await fn(el); } catch (e) { if (e.code !== 'locked') throw e; askPassword(() => go('records')); } };
+  on('#reviewed', guarded(async () => { await api('/api/records/reviewed', 'POST', { days: due }); delete recRange.review; await go('records'); toast('Marked as reviewed'); }));
+  on('#repdoc', () => docModal('Sales report', Docs.report(me.shop, r), `report_${r.from}_${r.to}`));
+  on('#csv', () => {
+    // A leading quote stops spreadsheet programs from running typed text as a formula.
+    const cell = v => { let s = String(v ?? ''); if (/^[=+\-@\t\r]/.test(s)) s = "'" + s; return `"${s.replace(/"/g, '""')}"`; };
+    const rows = [['Number', 'Type', 'Status', 'Business day', 'Time', 'Staff', 'Customer', 'Payment', 'Items', 'Discount', 'Tax', 'Total'],
+      ...r.txns.map(t => [t.no, t.type, t.status, t.day, Docs.when(me.shop, t.at), t.by, t.customer, t.payment, t.items.map(i => `${i.qty} x ${i.name} @ ${(i.price / 100).toFixed(2)}`).join('; '), (t.discount / 100).toFixed(2), (t.tax / 100).toFixed(2), (t.total / 100).toFixed(2)])];
+    Docs.download(new Blob(['﻿' + rows.map(x => x.map(cell).join(',')).join('\r\n')], { type: 'text/csv' }), `records_${r.from}_${r.to}.csv`);
+  });
+  on('#backup', guarded(async () => Docs.download(new Blob([JSON.stringify(await api('/api/backup'), null, 2)], { type: 'application/json' }), `mat-backup_${me.today}.json`)));
+  on('[data-doc]', el => showDocument(r.txns.find(t => t.id === el.dataset.doc)));
+  on('[data-pic]', el => modal('Photo of sale', `<img class="docimg" src="/photos/${esc(el.dataset.pic)}" alt="Photo of the goods">`));
+  on('[data-void]', el => {
+    const m = modal('Void this sale', `<p class="muted">It stays in the records, marked as voided, and stock is returned.</p><form>${field('Reason', 'reason', 'required')}<button type="submit" class="primary">Void sale</button></form>`);
+    onSubmit(m.querySelector('form'), async v => {
+      try { await api(`/api/records/${el.dataset.void}/void`, 'POST', v); closeModal(); await go('records'); }
+      catch (e) { if (e.code !== 'locked') throw e; askPassword(() => go('records')); }
+    });
+  });
+}
+// Clear the records from the screen once the unlock time has run out.
+setInterval(async () => {
+  if (!me || tab !== 'records' || !$('#lock')) return;
+  try { const now = await api('/api/me'); if (!now.unlocked) { closeModal(); await go('records'); } } catch {}
+}, 30000);
+
+/* ---------- boss: staff and settings ---------- */
+async function viewStaff() {
+  const staff = await api('/api/staff');
+  $('main').innerHTML = `<div class="card"><h2>Shop registration code</h2><p class="code">${esc(me.shop.code)}</p><p class="muted small">Staff sign in with this code, their username and password.</p>
+      <div style="max-width:170px;background:#fff;border-radius:8px">${Docs.qrSvg(location.origin + '/')}</div><p class="small muted">Staff can scan this to open the app at ${esc(location.origin)}</p></div>
+    <div class="row between"><h1>Staff</h1><button class="primary" id="news">Sign up staff</button></div><div style="margin-top:1rem">${staff.map(u => `<div class="card"><div class="row between"><div><b>${esc(u.name)}</b> <span class="badge">${u.role}</span><div class="small muted">Username: ${esc(u.username)}${u.active ? '' : ' · turned off'}</div></div>
+    <div class="row"><button data-card="${u.id}">Print / download card</button><button data-reset="${u.id}">Reset sign-in</button><button class="${u.active ? 'danger' : ''}" data-toggle="${u.id}">${u.active ? 'Turn off' : 'Turn on'}</button><button class="danger" data-delete-staff="${u.id}">Delete staff</button></div></div></div>`).join('') || '<p class="muted">No staff yet.</p>'}</div>`;
+  on('[data-card]', el => {
+    const u = staff.find(x => x.id === el.dataset.card);
+    showStaffAccessCard(u, '', false);
+    toast('This card has no password. Reset sign-in to issue a new password card.');
+  });
+  on('#news', () => {
+    const m = modal('Sign up staff', `<form><label>Role<select name="role"><option value="worker">Worker</option><option value="manager">Manager</option></select></label>
+      ${field('Full name', 'name', 'required')}${field('Username', 'username', 'required autocapitalize="none" autocomplete="off"')}${field('Password', 'password', passAttrs + ' required')}
+      <div id="pinbox" hidden>${field('Manager\'s 6-digit recovery PIN', 'pin', pinAttrs)}</div><button type="submit" class="primary">Create account</button></form>`);
+    const role = m.querySelector('[name=role]'); role.onchange = () => m.querySelector('#pinbox').hidden = role.value !== 'manager';
+    onSubmit(m.querySelector('form'), async v => {
+      const staffAccount = await api('/api/staff', 'POST', v);
+      closeModal(); await go('staff');
+      showStaffAccessCard(staffAccount, v.password, false);
+      toast('Account created. Print or save the access card now.');
+    });
+  });
+  on('[data-reset]', el => {
+    const u = staff.find(x => x.id === el.dataset.reset);
+    const m = modal(`Reset sign-in: ${u.name}`, `<form>${field('New password <span class="muted">(empty = keep)</span>', 'password', passAttrs)}${u.role === 'manager' ? field('New recovery PIN <span class="muted">(empty = keep)</span>', 'pin', pinAttrs) : ''}<button type="submit" class="primary">Save</button></form>`);
+    onSubmit(m.querySelector('form'), async v => {
+      if (!v.password && !v.pin) throw new Error('Enter something to change');
+      const updated = await api(`/api/staff/${u.id}`, 'PUT', v);
+      closeModal(); await go('staff');
+      if (v.password) {
+        showStaffAccessCard(updated, v.password, true);
+        toast('Password reset. Print or save the new access card now.');
+      } else toast('Saved. That person must sign in again.');
+    });
+  });
+  on('[data-toggle]', async el => { const u = staff.find(x => x.id === el.dataset.toggle); await api(`/api/staff/${u.id}`, 'PUT', { active: !u.active }); await go('staff'); });
+  on('[data-delete-staff]', el => {
+    const u = staff.find(x => x.id === el.dataset.deleteStaff);
+    if (!confirm(`Delete ${u.name}'s staff account? They will be signed out immediately and will no longer be able to sign in. Previous receipts and audit records will remain.`)) return;
+    run(async () => { await api(`/api/staff/${u.id}`, 'DELETE', {}); await go('staff'); toast(`${u.name}'s staff account was deleted`); });
+  });
+}
+async function viewSettings() {
+  const s = me.shop;
+  const check = (name, label) => `<label><input type="checkbox" name="${name}" ${s[name] ? 'checked' : ''}>${label}</label>`;
+  $('main').innerHTML = `<h1>Shop settings</h1><form class="card" style="margin-top:1rem"><div class="two">${field('Business name', 'name', 'required', s.name)}${field('Phone', 'phone', '', s.phone)}</div>${field('Address', 'address', '', s.address)}
+    <div class="two">${field('Closing time', 'closingTime', 'type="time" required', s.closingTime)}${field('Time zone', 'timezone', 'required', s.timezone)}${field('Currency', 'currency', 'required maxlength="6"', s.currency)}${field('Tax %', 'taxRate', 'type="number" min="0" max="100" step="0.01"', s.taxRate)}</div>
+    ${field('Message at the bottom of receipts', 'footer', '', s.footer)}<h3 style="margin:.5rem 0">What managers may do</h3>
+    ${check('managerCanAdd', 'Add new products and set their first price')}${check('managerCanPrice', 'Change prices of existing products')}${check('managerCanDiscount', 'Give discounts')}
+    <button type="submit" class="primary">Save settings</button></form>
+    <div class="card"><h2>Store access</h2><p class="muted small">${s.locked ? 'The store is locked. Managers and workers can sign in but cannot make any changes.' : 'The store is open for managers and workers.'}</p><p><button class="${s.locked ? 'primary' : 'danger'}" id="storelock">${s.locked ? 'Open store for staff' : 'Lock store for staff'}</button></p></div>
+    <div class="card"><h2>Closing alert</h2><p class="muted small">The report pops up while the app is open, or the next time you open it. You can also allow a notification for when the app is open in the background.</p><p><button id="notify">Allow notifications</button></p></div>`;
+  onSubmit($('main form'), async v => {
+    await api('/api/settings', 'PUT', { ...v, managerCanAdd: !!v.managerCanAdd, managerCanPrice: !!v.managerCanPrice, managerCanDiscount: !!v.managerCanDiscount });
+    me = await api('/api/me'); shell(); await go('settings'); toast('Settings saved');
+  });
+  on('#storelock', async () => {
+    const locked = !s.locked;
+    if (!confirm(locked ? 'Lock the store for all managers and workers? They will stay signed in but cannot take actions.' : 'Open the store for managers and workers?')) return;
+    await api('/api/store-lock', 'POST', { locked }); me = await api('/api/me'); shell(); await go('settings'); toast(locked ? 'Store locked for staff' : 'Store opened for staff');
+  });
+  on('#notify', async () => { if (!window.Notification) throw new Error('This device does not support notifications here'); toast(await Notification.requestPermission() === 'granted' ? 'Notifications allowed' : 'Notifications not allowed'); });
+}
+function viewAccount() {
+  $('main').innerHTML = `<h1>My account</h1><form class="card" style="margin-top:1rem">${field('Current password', 'current', 'type="password" required autocomplete="current-password"')}
+    ${field('New password <span class="muted">(empty = keep)</span>', 'password', passAttrs)}${lead() ? field('New 6-digit recovery PIN <span class="muted">(empty = keep)</span>', 'pin', pinAttrs) : ''}
+    <button type="submit" class="primary">Save changes</button></form>${installButton()}`;
+  onSubmit($('main form'), async (v, form) => { await api('/api/account', 'POST', v); form.reset(); toast('Saved'); });
+  bindInstall();
+}
+
+/* ---------- install as an app ---------- */
+const installButton = () => matchMedia('(display-mode: standalone)').matches ? '' : '<p class="center"><button data-install>⬇ Download the app</button></p>';
+function bindInstall() {
+  on('[data-install]', async () => {
+    if (installEvent) { installEvent.prompt(); await installEvent.userChoice; installEvent = null; return; }
+    modal('Install MAT Records', `<p><b>Android (Chrome):</b> open the ⋮ menu, then tap “Install app” or “Add to Home screen”.</p><p><b>iPhone / iPad (Safari):</b> tap Share, then “Add to Home Screen”.</p><p><b>Computer (Chrome or Edge):</b> click the install icon in the address bar.</p><p class="muted small">Installing needs the website to be on a secure https address.</p>`);
+  });
+}
+addEventListener('beforeinstallprompt', e => { e.preventDefault(); installEvent = e; });
+addEventListener('online', () => { connectionStatus(); toast('You are back online.'); });
+addEventListener('offline', connectionStatus);
+connectionStatus();
+if ('serviceWorker' in navigator) navigator.serviceWorker.register('/sw.js').catch(() => {});
+boot();

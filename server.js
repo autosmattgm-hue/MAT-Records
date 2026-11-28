@@ -1,0 +1,704 @@
+// MAT Records server. No npm packages needed: just Node.js 18 or newer.
+'use strict';
+const http = require('http');
+const fs = require('fs');
+const path = require('path');
+const crypto = require('crypto');
+
+const PORT = process.env.PORT || 3000;
+const DATA = process.env.DATA_DIR || path.join(__dirname, 'data');
+const PUB = path.join(__dirname, 'public');
+const DB_FILE = path.join(DATA, 'db.json');
+const PHOTOS = path.join(DATA, 'photos');
+fs.mkdirSync(PHOTOS, { recursive: true });
+fs.mkdirSync(path.join(DATA, 'backups'), { recursive: true });
+
+/* ---------- storage ---------- */
+let db = { shops: [], users: [], sessions: {}, products: [], txns: [], log: [], customers: [], inventory: [] };
+// A damaged data file must stop the server, never be silently replaced.
+if (fs.existsSync(DB_FILE)) db = JSON.parse(fs.readFileSync(DB_FILE, 'utf8'));
+// Forward-compatible migration for stores created before inventory and customer
+// records were introduced. Existing records are preserved exactly as they are.
+for (const key of ['shops', 'users', 'products', 'txns', 'log', 'customers', 'inventory']) {
+  if (!Array.isArray(db[key])) db[key] = [];
+}
+if (!db.sessions || typeof db.sessions !== 'object' || Array.isArray(db.sessions)) db.sessions = {};
+
+function save() {
+  const day = new Date().toISOString().slice(0, 10);
+  const backup = path.join(DATA, 'backups', `db-${day}.json`);
+  if (fs.existsSync(DB_FILE) && !fs.existsSync(backup)) fs.copyFileSync(DB_FILE, backup);
+  fs.writeFileSync(DB_FILE + '.tmp', JSON.stringify(db), { mode: 0o600 });
+  fs.renameSync(DB_FILE + '.tmp', DB_FILE);
+}
+
+/* ---------- helpers ---------- */
+class Fail extends Error { constructor(msg, status = 400, code) { super(msg); this.status = status; this.code = code; } }
+const need = (cond, msg, status, code) => { if (!cond) throw new Fail(msg, status, code); };
+const id = () => crypto.randomBytes(9).toString('hex');
+const sha = s => crypto.createHash('sha256').update(s).digest('hex');
+const text = (v, max = 100) => String(v ?? '').trim().slice(0, max);
+function randomCode(len) {
+  const abc = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+  return Array.from({ length: len }, () => abc[crypto.randomInt(abc.length)]).join('');
+}
+function hash(secret) {
+  const salt = crypto.randomBytes(16).toString('hex');
+  return salt + ':' + crypto.scryptSync(String(secret), salt, 32).toString('hex');
+}
+function verify(secret, stored) {
+  if (!stored) return false;
+  const [salt, key] = stored.split(':');
+  return crypto.timingSafeEqual(Buffer.from(key, 'hex'), crypto.scryptSync(String(secret), salt, 32));
+}
+const checkPassword = p => { need(typeof p === 'string' && p.length >= 8 && p.length <= 200, 'Password must be at least 8 characters'); return p; };
+const checkPin = p => {
+  need(/^\d{6}$/.test(p || ''), 'Recovery PIN must be exactly 6 digits');
+  need(!/^(\d)\1{5}$/.test(p) && p !== '123456' && p !== '654321', 'That PIN is too easy to guess');
+  return p;
+};
+// Money is kept as whole cents so totals never drift.
+function money(v, label = 'Amount') {
+  const n = Number(v);
+  need(v !== '' && v !== null && Number.isFinite(n) && n >= 0 && n <= 1e12, `${label} is not a valid amount`);
+  return Math.round(n * 100);
+}
+
+/* ---------- attempt limits (stops password and PIN guessing) ---------- */
+const tries = new Map();
+function guard(key) {
+  const t = tries.get(key);
+  need(!t || t.n < 5 || Date.now() > t.until, 'Too many wrong attempts. Wait 15 minutes and try again.', 429);
+  if (t && t.n >= 5) tries.delete(key);
+}
+function strike(key) {
+  const t = tries.get(key) || { n: 0 };
+  t.n++; t.until = Date.now() + 15 * 60e3; tries.set(key, t);
+}
+
+/* ---------- shop time ---------- */
+function localParts(ts, tz) {
+  const p = Object.fromEntries(new Intl.DateTimeFormat('en-CA', {
+    timeZone: tz, year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', hourCycle: 'h23'
+  }).formatToParts(new Date(ts)).map(x => [x.type, x.value]));
+  return { date: `${p.year}-${p.month}-${p.day}`, time: `${p.hour}:${p.minute}` };
+}
+const minutes = hm => Number(hm.slice(0, 2)) * 60 + Number(hm.slice(3));
+// Shops that close after midnight (before 06:00) keep those sales on the previous business day.
+const overnight = shop => minutes(shop.closingTime) < 360;
+function businessDay(shop, ts = Date.now()) {
+  return localParts(ts - (overnight(shop) ? minutes(shop.closingTime) * 60e3 : 0), shop.timezone).date;
+}
+function isClosed(shop, day) {
+  const today = businessDay(shop);
+  if (day < today) return true;
+  if (day > today || overnight(shop)) return false;
+  return localParts(Date.now(), shop.timezone).time >= shop.closingTime;
+}
+function pendingDays(shop) {
+  const days = new Set(db.txns.filter(t => t.shopId === shop.id).map(t => t.day));
+  days.add(businessDay(shop));
+  return [...days].filter(d => isClosed(shop, d) && !shop.reviewed.includes(d)).sort();
+}
+
+/* ---------- photos ---------- */
+function savePhoto(shopId, dataUrl) {
+  if (!dataUrl) return null;
+  const m = /^data:image\/jpeg;base64,([A-Za-z0-9+/=]+)$/.exec(dataUrl);
+  need(m, 'Photo format not supported');
+  const buf = Buffer.from(m[1], 'base64');
+  need(buf.length < 1.5e6 && buf[0] === 0xff && buf[1] === 0xd8, 'Photo is too large or damaged');
+  const name = `${shopId}-${id()}.jpg`;
+  fs.writeFileSync(path.join(PHOTOS, name), buf);
+  return name;
+}
+
+/* ---------- views: only send what each role may see ---------- */
+const publicUser = u => ({ id: u.id, role: u.role, name: u.name, username: u.username, active: u.active, hasPin: !!u.pin });
+const publicShop = s => {
+  const { reviewed, counters, ...rest } = s;
+  return rest;
+};
+const publicProduct = (ctx, product) => {
+  if (ctx.user.role === 'boss') return product;
+  const { costPrice, ...safe } = product;
+  return safe;
+};
+const mine = (list, ctx) => list.filter(x => x.shopId === ctx.shop.id);
+function log(ctx, action) {
+  db.log.push({ shopId: ctx.shop.id, at: Date.now(), byId: ctx.user.id, by: ctx.user.name, role: ctx.user.role, action });
+}
+function movement(ctx, product, change, reason, reference = '') {
+  if (product.stock === null || !change) return;
+  db.inventory.push({ id: id(), shopId: ctx.shop.id, productId: product.id, product: product.name, change, after: product.stock, reason: text(reason, 120), reference, at: Date.now(), byId: ctx.user.id, by: ctx.user.name });
+}
+
+/* ---------- sales logic ---------- */
+function buildItems(ctx, items, type) {
+  need(Array.isArray(items) && items.length > 0 && items.length <= 200, 'Add at least one item');
+  return items.map(i => {
+    const qty = Number(i.qty);
+    need(Number.isInteger(qty) && qty > 0 && qty <= 100000, 'Quantity must be a whole number above 0');
+    // A custom item deliberately has no product ID: it appears on the document
+    // but cannot change stock for a catalogue product that was not selected.
+    if (!text(i.productId, 60)) {
+      need(['sale', 'invoice'].includes(type), 'Custom items can only be used on receipts or invoices');
+      const name = text(i.name, 100);
+      need(name, 'Enter a name for each custom item');
+      need(i.price !== undefined && i.price !== null && i.price !== '', 'Enter a price for each custom item');
+      return { productId: '', code: '', name, price: money(i.price, 'Custom item price'), cataloguePrice: null, priceOverridden: false, customItem: true, qty };
+    }
+    const p = mine(db.products, ctx).find(x => x.id === i.productId && !x.archived);
+    need(p, 'A product in the cart no longer exists');
+    const hasOverride = i.price !== undefined && i.price !== null && i.price !== '';
+    const canOverride = ctx.user.role === 'boss' || (ctx.user.role === 'manager' && ctx.shop.managerCanPrice);
+    need(!hasOverride || canOverride, 'You are not allowed to change a product price', 403);
+    const price = hasOverride ? money(i.price, 'Line price') : p.price;
+    // Preserve the exact authorized price on the document, even if the
+    // catalogue price changes later. An override never changes the catalogue.
+    return { productId: p.id, code: p.code, name: p.name, price, cataloguePrice: p.price, priceOverridden: hasOverride && price !== p.price, qty };
+  });
+}
+function takeStock(ctx, items, reason = 'Sale completed', reference = '') {
+  const wanted = {};
+  items.filter(i => i.productId).forEach(i => wanted[i.productId] = (wanted[i.productId] || 0) + i.qty);
+  const list = Object.entries(wanted).map(([pid, q]) => [mine(db.products, ctx).find(p => p.id === pid), q]);
+  list.forEach(([p, q]) => need(!p || p.stock === null || p.stock >= q, p && `Only ${p.stock} of "${p.name}" left in stock`));
+  list.forEach(([p, q]) => { if (p && p.stock !== null) { p.stock -= q; movement(ctx, p, -q, reason, reference); } });
+}
+function totals(ctx, items, discountInput) {
+  const subtotal = items.reduce((a, i) => a + i.price * i.qty, 0);
+  const discount = discountInput ? money(discountInput, 'Discount') : 0;
+  need(!discount || ctx.user.role === 'boss' || (ctx.user.role === 'manager' && ctx.shop.managerCanDiscount), 'You are not allowed to give discounts', 403);
+  need(discount <= subtotal, 'Discount is bigger than the total');
+  const tax = Math.round((subtotal - discount) * ctx.shop.taxRate / 100);
+  return { subtotal, discount, tax, taxRate: ctx.shop.taxRate, total: subtotal - discount + tax };
+}
+const PREFIX = { sale: 'RCT', invoice: 'INV', process: 'ORD', check: 'CHK' };
+function addTxn(ctx, type, fields) {
+  const n = ctx.shop.counters[type] = (ctx.shop.counters[type] || 0) + 1;
+  const t = {
+    id: id(), shopId: ctx.shop.id, type, no: `${PREFIX[type]}-${String(n).padStart(5, '0')}`,
+    status: { sale: 'completed', invoice: 'unpaid', process: 'open', check: 'checked' }[type],
+    at: Date.now(), day: businessDay(ctx.shop), byId: ctx.user.id, by: ctx.user.name, role: ctx.user.role, ...fields
+  };
+  db.txns.push(t);
+  return t;
+}
+
+function report(ctx, from, to) {
+  const list = mine(db.txns, ctx).filter(t => t.day >= from && t.day <= to);
+  const sales = list.filter(t => t.type === 'sale' && t.status === 'completed');
+  const group = (rows, key, val) => rows.reduce((o, r) => {
+    const k = key(r); o[k] = o[k] || { name: k, count: 0, total: 0 };
+    o[k].count += val(r)[0]; o[k].total += val(r)[1]; return o;
+  }, {});
+  const sorted = o => Object.values(o).sort((a, b) => b.total - a.total);
+  return {
+    from, to, txns: list.slice().reverse(),
+    total: sales.reduce((a, t) => a + t.total, 0),
+    discounts: sales.reduce((a, t) => a + t.discount, 0),
+    tax: sales.reduce((a, t) => a + t.tax, 0),
+    saleCount: sales.length,
+    itemCount: sales.reduce((a, t) => a + t.items.reduce((b, i) => b + i.qty, 0), 0),
+    voided: list.filter(t => t.status === 'voided').length,
+    checks: list.filter(t => t.type === 'check').length,
+    byStaff: sorted(group(sales, t => t.by, t => [1, t.total])),
+    byPayment: sorted(group(sales, t => t.payment, t => [1, t.total])),
+    byProduct: sorted(group(sales.flatMap(t => t.items), i => i.name, i => [i.qty, i.qty * i.price])),
+    activity: mine(db.log, ctx).filter(l => { const d = businessDay(ctx.shop, l.at); return d >= from && d <= to; }).reverse()
+  };
+}
+
+/* ---------- API ---------- */
+const routes = [];
+// access: 'public', 'any' (signed in), 'lead' (boss or manager), 'boss', 'records' (boss + password re-entered)
+const route = (method, url, access, fn) => routes.push({ method, parts: url.split('/'), access, fn });
+
+function startSession(res, req, user) {
+  const token = crypto.randomBytes(32).toString('hex');
+  db.sessions[sha(token)] = { userId: user.id, expires: Date.now() + 14 * 864e5, unlockedUntil: 0 };
+  setCookie(res, req, token, 14 * 86400);
+}
+function setCookie(res, req, token, age) {
+  const secure = req.headers['x-forwarded-proto'] === 'https' ? '; Secure' : '';
+  res.setHeader('Set-Cookie', `mat=${token}; HttpOnly; SameSite=Strict; Path=/; Max-Age=${age}${secure}`);
+}
+const endSessions = (userId, except) => {
+  for (const [k, s] of Object.entries(db.sessions)) if (s.userId === userId && k !== except) delete db.sessions[k];
+};
+
+function shopSettings(b) {
+  need(/^([01]\d|2[0-3]):[0-5]\d$/.test(b.closingTime || ''), 'Choose a closing time');
+  try { new Intl.DateTimeFormat('en', { timeZone: b.timezone }); } catch { throw new Fail('Unknown time zone'); }
+  need(b.timezone, 'Unknown time zone');
+  const taxRate = Number(b.taxRate || 0);
+  need(taxRate >= 0 && taxRate <= 100, 'Tax must be between 0 and 100');
+  need(text(b.name), 'Business name is required');
+  return {
+    name: text(b.name, 80), closingTime: b.closingTime, timezone: b.timezone, taxRate,
+    currency: text(b.currency, 6) || '$', address: text(b.address, 160), phone: text(b.phone, 40),
+    footer: text(b.footer, 160)
+  };
+}
+
+route('POST', '/api/register', 'public', ({ b, res, req }) => {
+  const email = text(b.email, 120).toLowerCase();
+  need(/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email), 'Enter a valid business email');
+  need(!db.shops.some(s => s.email === email), 'That email already has an account. Sign in instead.');
+  need(text(b.ownerName), 'Your name is required');
+  const settings = shopSettings(b);
+  checkPassword(b.password); checkPin(b.pin);
+  let code; do code = 'MAT-' + randomCode(6); while (db.shops.some(s => s.code === code));
+  const shop = { id: id(), code, email, ...settings, locked: false, managerCanAdd: true, managerCanPrice: false, managerCanDiscount: false, reviewed: [], counters: {}, createdAt: Date.now() };
+  // Do not ask for a report about the registration day if it is already past closing.
+  if (isClosed(shop, businessDay(shop))) shop.reviewed.push(businessDay(shop));
+  const user = { id: id(), shopId: shop.id, role: 'boss', name: text(b.ownerName, 60), username: '', pass: hash(b.password), pin: hash(b.pin), active: true };
+  db.shops.push(shop); db.users.push(user);
+  startSession(res, req, user);
+  return { shopCode: code };
+});
+
+function findAccount(b) {
+  const key = text(b.shop, 120).toLowerCase();
+  const username = text(b.username, 40).toLowerCase();
+  const shop = db.shops.find(s => s.email === key || s.code.toLowerCase() === key);
+  const user = shop && db.users.find(u => u.shopId === shop.id && u.active && (username ? u.username === username : u.role === 'boss'));
+  return { user, limit: `${shop ? shop.id : key}|${user ? user.id : username}` };
+}
+route('POST', '/api/login', 'public', ({ b, res, req }) => {
+  const { user, limit } = findAccount(b);
+  guard('login|' + limit);
+  if (!user || !verify(b.password, user.pass)) { strike('login|' + limit); throw new Fail('Wrong shop, username or password', 401); }
+  tries.delete('login|' + limit);
+  startSession(res, req, user);
+  return {};
+});
+route('POST', '/api/recover', 'public', ({ b }) => {
+  const { user, limit } = findAccount(b);
+  guard('pin|' + limit);
+  checkPassword(b.password);
+  if (!user || user.role === 'worker' || !verify(b.pin, user.pin)) {
+    strike('pin|' + limit);
+    throw new Fail('Details or PIN are wrong. Workers must ask the boss to reset their password.', 401);
+  }
+  user.pass = hash(b.password);
+  tries.delete('pin|' + limit); tries.delete('login|' + limit);
+  endSessions(user.id);
+  log({ shop: { id: user.shopId }, user }, 'Reset password with recovery PIN');
+  return {};
+});
+route('POST', '/api/logout', 'any', ({ ctx, res, req }) => { delete db.sessions[ctx.key]; setCookie(res, req, '', 0); return {}; });
+
+route('GET', '/api/me', 'any', ({ ctx }) => ({
+  user: publicUser(ctx.user), shop: publicShop(ctx.shop),
+  pendingDays: ctx.user.role === 'boss' ? pendingDays(ctx.shop) : [],
+  today: businessDay(ctx.shop),
+  unlocked: ctx.user.role === 'boss' && ctx.session.unlockedUntil > Date.now()
+}));
+
+// The dashboard deliberately derives its totals from transactions every time.
+// That keeps the cards truthful even after a void, a stock correction, or an
+// invoice is completed later.
+route('GET', '/api/dashboard', 'any', ({ ctx }) => {
+  const today = businessDay(ctx.shop);
+  const ownOnly = ctx.user.role === 'worker';
+  const sales = mine(db.txns, ctx).filter(t => t.type === 'sale' && t.status === 'completed' && t.day === today && (!ownOnly || t.byId === ctx.user.id));
+  const visibleActivity = mine(db.log, ctx).filter(l => !ownOnly || l.byId === ctx.user.id || (!l.byId && l.by === ctx.user.name));
+  const stock = mine(db.products, ctx).filter(p => !p.archived);
+  const staff = mine(db.users, ctx).filter(u => u.active && u.role !== 'boss');
+  const pending = mine(db.txns, ctx).filter(t => (t.type === 'process' && t.status === 'open') || (t.type === 'invoice' && t.status === 'unpaid'));
+  return {
+    today,
+    status: isClosed(ctx.shop, today) ? 'READY FOR REVIEW' : 'OPEN',
+    salesTotal: sales.reduce((sum, t) => sum + t.total, 0),
+    transactions: sales.length,
+    itemsSold: sales.reduce((sum, t) => sum + t.items.reduce((n, item) => n + item.qty, 0), 0),
+    productCount: stock.length,
+    lowStock: stock.filter(p => p.stock !== null && p.stock <= (Number.isInteger(p.minStock) ? p.minStock : 5)).map(p => publicProduct(ctx, p)),
+    staffCount: staff.length,
+    customerCount: ownOnly ? 0 : mine(db.customers, ctx).filter(c => !c.archived).length,
+    pendingCount: ownOnly ? 0 : pending.length,
+    topProducts: Object.values(sales.flatMap(t => t.items).reduce((out, item) => {
+      const row = out[item.productId] || (out[item.productId] = { name: item.name, quantity: 0, total: 0 });
+      row.quantity += item.qty; row.total += item.qty * item.price; return out;
+    }, {})).sort((a, b) => b.total - a.total).slice(0, 5),
+    recent: sales.slice().sort((a, b) => b.at - a.at).slice(0, 5),
+    activity: visibleActivity.slice().sort((a, b) => b.at - a.at).slice(0, 6)
+  };
+});
+
+route('POST', '/api/account', 'any', ({ ctx, b }) => {
+  const key = 'own|' + ctx.user.id; guard(key);
+  if (!verify(b.current, ctx.user.pass)) { strike(key); throw new Fail('Current password is wrong'); }
+  if (b.pin) { need(ctx.user.role !== 'worker', 'Workers do not have a recovery PIN', 403); checkPin(b.pin); }
+  if (b.password) checkPassword(b.password);
+  need(b.pin || b.password, 'Enter a new password or PIN');
+  if (b.password) { ctx.user.pass = hash(b.password); endSessions(ctx.user.id, ctx.key); }
+  if (b.pin) ctx.user.pin = hash(b.pin);
+  log(ctx, 'Changed own sign-in details');
+  return {};
+});
+
+/* products */
+function productFields(ctx, b, old) {
+  const name = text(b.name, 100);
+  need(name, 'Product name is required');
+  const stock = b.stock === '' || b.stock === null || b.stock === undefined ? null : Number(b.stock);
+  need(stock === null || (Number.isInteger(stock) && stock >= 0), 'Stock must be a whole number');
+  const minStock = b.minStock === '' || b.minStock === null || b.minStock === undefined ? 5 : Number(b.minStock);
+  need(Number.isInteger(minStock) && minStock >= 0 && minStock <= 1000000, 'Low-stock level must be a whole number');
+  const barcode = text(b.barcode, 60);
+  need(!barcode || !mine(db.products, ctx).some(p => !p.archived && p !== old && p.barcode === barcode), 'Another product already uses that barcode');
+  const sku = text(b.sku, 60).toUpperCase();
+  need(!sku || !mine(db.products, ctx).some(p => !p.archived && p !== old && p.sku === sku), 'Another product already uses that SKU');
+  const costPrice = ctx.user.role === 'boss' && b.costPrice !== '' && b.costPrice !== undefined ? money(b.costPrice, 'Cost price') : (old?.costPrice || 0);
+  return { name, sku, price: money(b.price, 'Price'), costPrice, stock, minStock, category: text(b.category, 40), brand: text(b.brand, 60), description: text(b.description, 500), barcode };
+}
+route('GET', '/api/products', 'any', ({ ctx }) => mine(db.products, ctx).filter(p => !p.archived).map(p => publicProduct(ctx, p)));
+route('POST', '/api/products', 'lead', ({ ctx, b }) => {
+  need(ctx.user.role === 'boss' || ctx.shop.managerCanAdd, 'The boss has not allowed managers to add products', 403);
+  const fields = productFields(ctx, b);
+  let code; do code = randomCode(8); while (db.products.some(p => p.code === code));
+  const p = { id: id(), shopId: ctx.shop.id, code, ...fields, photo: savePhoto(ctx.shop.id, b.photoData), archived: false, createdBy: ctx.user.name, createdAt: Date.now() };
+  db.products.push(p);
+  if (p.stock !== null && p.stock > 0) movement(ctx, p, p.stock, 'Opening stock');
+  log(ctx, `Added product "${p.name}" at ${(p.price / 100).toFixed(2)}`);
+  return publicProduct(ctx, p);
+});
+route('PUT', '/api/products/:id', 'lead', ({ ctx, b, params }) => {
+  const p = mine(db.products, ctx).find(x => x.id === params.id && !x.archived);
+  need(p, 'Product not found', 404);
+  const f = productFields(ctx, b, p);
+  if (f.price !== p.price) {
+    need(ctx.user.role === 'boss' || ctx.shop.managerCanPrice, 'Only the boss can change a price', 403);
+    log(ctx, `Changed price of "${p.name}" from ${(p.price / 100).toFixed(2)} to ${(f.price / 100).toFixed(2)}`);
+  }
+  if (f.stock !== p.stock) {
+    const previous = p.stock;
+    log(ctx, `Changed stock of "${f.name}" from ${previous ?? 'not tracked'} to ${f.stock ?? 'not tracked'}`);
+    // A switch from untracked stock establishes a new baseline, rather than
+    // pretending a historical stock movement happened.
+    if (previous !== null && f.stock !== null) { p.stock = f.stock; movement(ctx, p, f.stock - previous, 'Manual stock adjustment'); }
+  }
+  if (f.name !== p.name) log(ctx, `Renamed "${p.name}" to "${f.name}"`);
+  const photo = b.photoData ? savePhoto(ctx.shop.id, b.photoData) : (b.removePhoto ? null : p.photo);
+  if (photo !== p.photo) log(ctx, `Changed photo of "${f.name}"`);
+  Object.assign(p, f, { photo });
+  return publicProduct(ctx, p);
+});
+route('DELETE', '/api/products/:id', 'boss', ({ ctx, params }) => {
+  const p = mine(db.products, ctx).find(x => x.id === params.id);
+  need(p, 'Product not found', 404);
+  p.archived = true; log(ctx, `Removed product "${p.name}"`);
+  return {};
+});
+route('POST', '/api/products/:id/adjust-stock', 'lead', ({ ctx, b, params }) => {
+  need(ctx.user.role === 'boss' || ctx.shop.managerCanAdd, 'The boss has not allowed managers to adjust stock', 403);
+  const product = mine(db.products, ctx).find(p => p.id === params.id && !p.archived);
+  need(product, 'Product not found', 404);
+  need(product.stock !== null, 'Turn on stock tracking for this product before adjusting it');
+  const change = Number(b.change);
+  need(Number.isInteger(change) && change !== 0 && Math.abs(change) <= 1000000, 'Enter a whole stock adjustment');
+  need(product.stock + change >= 0, `This would leave ${product.name} below zero stock`);
+  const reason = text(b.reason, 120); need(reason, 'Give a reason for this stock adjustment');
+  product.stock += change; movement(ctx, product, change, reason);
+  log(ctx, `Adjusted stock of "${product.name}" by ${change > 0 ? '+' : ''}${change}: ${reason}`);
+  return publicProduct(ctx, product);
+});
+route('POST', '/api/products/import', 'lead', ({ ctx, b }) => {
+  need(ctx.user.role === 'boss' || ctx.shop.managerCanAdd, 'The boss has not allowed managers to add products', 403);
+  need(Array.isArray(b.rows) && b.rows.length > 0 && b.rows.length <= 300, 'Upload 1 to 300 product rows');
+  const staged = [];
+  const stagedSkus = new Set(), stagedBarcodes = new Set();
+  b.rows.forEach((row, index) => {
+    try {
+      const fields = productFields(ctx, row || {});
+      if (fields.sku) { need(!stagedSkus.has(fields.sku), `Duplicate SKU in row ${index + 1}`); stagedSkus.add(fields.sku); }
+      if (fields.barcode) { need(!stagedBarcodes.has(fields.barcode), `Duplicate barcode in row ${index + 1}`); stagedBarcodes.add(fields.barcode); }
+      staged.push(fields);
+    } catch (e) { throw new Fail(`Row ${index + 1}: ${e.message}`, e.status || 400); }
+  });
+  const created = staged.map(fields => {
+    let code; do code = randomCode(8); while (db.products.some(p => p.code === code));
+    const product = { id: id(), shopId: ctx.shop.id, code, ...fields, photo: null, archived: false, createdBy: ctx.user.name, createdAt: Date.now() };
+    db.products.push(product); if (product.stock !== null && product.stock > 0) movement(ctx, product, product.stock, 'Imported opening stock'); return publicProduct(ctx, product);
+  });
+  log(ctx, `Imported ${created.length} products from CSV`); return { created };
+});
+
+/* customers and inventory */
+function customerFields(b) {
+  const name = text(b.name, 80);
+  need(name, 'Customer name is required');
+  return { name, phone: text(b.phone, 40), email: text(b.email, 120).toLowerCase(), address: text(b.address, 180), notes: text(b.notes, 400) };
+}
+function customerForTransaction(ctx, b) {
+  const customerId = text(b.customerId, 40);
+  if (customerId) {
+    const customer = mine(db.customers, ctx).find(c => c.id === customerId && !c.archived);
+    need(customer, 'Customer not found', 404); return customer;
+  }
+  const name = text(b.customer, 80);
+  if (!name) return null;
+  const contact = text(b.customerContact, 80);
+  const key = (contact || name).toLowerCase();
+  let customer = mine(db.customers, ctx).find(c => !c.archived && (c.phone.toLowerCase() === key || c.email.toLowerCase() === key || (!contact && c.name.toLowerCase() === key)));
+  if (!customer) {
+    customer = { id: id(), shopId: ctx.shop.id, name, phone: contact, email: '', address: '', notes: '', createdAt: Date.now(), createdBy: ctx.user.name, archived: false };
+    db.customers.push(customer); log(ctx, `Added customer "${customer.name}" from a sale`);
+  }
+  return customer;
+}
+route('GET', '/api/customers', 'lead', ({ ctx, query }) => {
+  const q = text(query.get('q'), 80).toLowerCase();
+  return mine(db.customers, ctx).filter(c => !c.archived && (!q || [c.name, c.phone, c.email].join(' ').toLowerCase().includes(q))).map(c => {
+    const sales = mine(db.txns, ctx).filter(t => t.customerId === c.id && t.type === 'sale' && t.status === 'completed');
+    return { ...c, salesCount: sales.length, totalSpent: sales.reduce((sum, t) => sum + t.total, 0), lastPurchase: sales.reduce((last, t) => Math.max(last, t.at), 0) };
+  }).sort((a, b) => b.lastPurchase - a.lastPurchase || a.name.localeCompare(b.name));
+});
+route('POST', '/api/customers', 'lead', ({ ctx, b }) => {
+  const fields = customerFields(b);
+  const duplicate = mine(db.customers, ctx).find(c => !c.archived && ((fields.email && c.email === fields.email) || (fields.phone && c.phone === fields.phone)));
+  need(!duplicate, 'A customer already uses that email or phone');
+  const customer = { id: id(), shopId: ctx.shop.id, ...fields, archived: false, createdAt: Date.now(), createdBy: ctx.user.name };
+  db.customers.push(customer); log(ctx, `Added customer "${customer.name}"`); return customer;
+});
+route('PUT', '/api/customers/:id', 'lead', ({ ctx, b, params }) => {
+  const customer = mine(db.customers, ctx).find(c => c.id === params.id && !c.archived);
+  need(customer, 'Customer not found', 404);
+  const fields = customerFields(b);
+  const duplicate = mine(db.customers, ctx).find(c => c !== customer && !c.archived && ((fields.email && c.email === fields.email) || (fields.phone && c.phone === fields.phone)));
+  need(!duplicate, 'A customer already uses that email or phone');
+  Object.assign(customer, fields, { updatedAt: Date.now(), updatedBy: ctx.user.name }); log(ctx, `Updated customer "${customer.name}"`); return customer;
+});
+route('DELETE', '/api/customers/:id', 'boss', ({ ctx, params }) => {
+  const customer = mine(db.customers, ctx).find(c => c.id === params.id && !c.archived);
+  need(customer, 'Customer not found', 404);
+  customer.archived = true; customer.archivedAt = Date.now(); customer.archivedBy = ctx.user.name;
+  log(ctx, `Archived customer "${customer.name}"`); return {};
+});
+route('GET', '/api/inventory', 'lead', ({ ctx, query }) => {
+  const productId = text(query.get('productId'), 40);
+  return mine(db.inventory, ctx).filter(m => !productId || m.productId === productId).sort((a, b) => b.at - a.at).slice(0, 500);
+});
+
+/* selling */
+route('POST', '/api/txns', 'any', ({ ctx, b }) => {
+  need(['sale', 'invoice', 'process', 'check'].includes(b.type), 'Unknown action');
+  const requestId = text(b.requestId, 60);
+  // A repeated tap or a retry on bad internet must not record the same sale twice.
+  const dup = requestId && mine(db.txns, ctx).find(t => t.requestId === requestId && t.byId === ctx.user.id);
+  if (dup) return dup;
+  const items = buildItems(ctx, b.items, b.type);
+  const sums = totals(ctx, items, ['sale', 'invoice'].includes(b.type) ? b.discount : 0);
+  const photo = savePhoto(ctx.shop.id, b.photoData);
+  const overrides = items.filter(i => i.priceOverridden);
+  if (overrides.length) log(ctx, `Used authorized custom price${overrides.length > 1 ? 's' : ''} on ${overrides.map(i => '"' + i.name + '"').join(', ')}`);
+  const customItems = items.filter(i => i.customItem);
+  if (customItems.length) log(ctx, `Added custom item${customItems.length > 1 ? 's' : ''} to ${b.type}: ${customItems.map(i => '"' + i.name + '"').join(', ')}`);
+  const customer = customerForTransaction(ctx, b);
+  if (b.type === 'sale') takeStock(ctx, items, 'Sale completed');
+  return addTxn(ctx, b.type, {
+    requestId, items, ...sums, photo, customerId: customer?.id || '', customer: customer?.name || '', customerContact: customer ? (customer.phone || customer.email) : '',
+    note: text(b.note, 200), payment: b.type === 'sale' ? text(b.payment, 30) || 'Cash' : '',
+    due: /^\d{4}-\d\d-\d\d$/.test(b.due || '') ? b.due : ''
+  });
+});
+// Unfinished work only. This is not the sales history.
+route('GET', '/api/open', 'any', ({ ctx }) => mine(db.txns, ctx)
+  .filter(t => (t.type === 'process' && t.status === 'open') || (t.type === 'invoice' && t.status === 'unpaid')).reverse());
+route('GET', '/api/documents', 'any', ({ ctx, query }) => {
+  const type = text(query.get('type'), 20);
+  need(['sale', 'invoice'].includes(type), 'Unknown document type');
+  const isWorker = ctx.user.role === 'worker';
+  return mine(db.txns, ctx).filter(t => t.type === type && (!isWorker || t.byId === ctx.user.id)).sort((a, b) => b.at - a.at).slice(0, 200);
+});
+const openTxn = (ctx, tid) => {
+  const t = mine(db.txns, ctx).find(x => x.id === tid && ['open', 'unpaid'].includes(x.status));
+  need(t, 'This order was already finished or cancelled', 404);
+  return t;
+};
+route('POST', '/api/open/:id/complete', 'any', ({ ctx, b, params }) => {
+  const t = openTxn(ctx, params.id);
+  takeStock(ctx, t.items, `Completed ${t.no}`, t.no);
+  t.status = t.type === 'invoice' ? 'paid' : 'completed';
+  const { items, subtotal, discount, tax, taxRate, total, customer, customerContact, note, photo } = t;
+  return addTxn(ctx, 'sale', { items, subtotal, discount, tax, taxRate, total, customerId: t.customerId || '', customer, customerContact, note, photo, payment: text(b.payment, 30) || 'Cash', from: t.no });
+});
+route('POST', '/api/open/:id/cancel', 'lead', ({ ctx, params }) => {
+  const t = openTxn(ctx, params.id);
+  t.status = 'cancelled'; log(ctx, `Cancelled ${t.no}`);
+  return {};
+});
+
+/* boss only: records */
+route('POST', '/api/unlock', 'boss', ({ ctx, b }) => {
+  const key = 'unlock|' + ctx.user.id; guard(key);
+  if (!verify(b.password, ctx.user.pass)) { strike(key); throw new Fail('Wrong password'); }
+  tries.delete(key);
+  ctx.session.unlockedUntil = Date.now() + 10 * 60e3;
+  return {};
+});
+route('POST', '/api/lock', 'boss', ({ ctx }) => { ctx.session.unlockedUntil = 0; return {}; });
+route('GET', '/api/records', 'records', ({ ctx, query }) => {
+  const day = v => (/^\d{4}-\d\d-\d\d$/.test(v || '') ? v : businessDay(ctx.shop));
+  return report(ctx, day(query.get('from')), day(query.get('to')));
+});
+route('POST', '/api/records/reviewed', 'records', ({ ctx, b }) => {
+  const due = pendingDays(ctx.shop);
+  (Array.isArray(b.days) ? b.days : []).forEach(d => { if (due.includes(d)) ctx.shop.reviewed.push(d); });
+  return {};
+});
+route('POST', '/api/records/:id/void', 'records', ({ ctx, b, params }) => {
+  const t = mine(db.txns, ctx).find(x => x.id === params.id && x.type === 'sale' && x.status === 'completed');
+  need(t, 'Sale not found', 404);
+  need(text(b.reason), 'Give a reason');
+  t.status = 'voided'; t.voidReason = text(b.reason, 200);
+  t.items.forEach(i => { const p = mine(db.products, ctx).find(x => x.id === i.productId); if (p && p.stock !== null) { p.stock += i.qty; movement(ctx, p, i.qty, `Stock returned after void ${t.no}`, t.no); } });
+  const source = t.from && mine(db.txns, ctx).find(x => x.no === t.from);
+  if (source) source.status = 'cancelled';
+  log(ctx, `Voided ${t.no}: ${t.voidReason}`);
+  return {};
+});
+route('GET', '/api/backup', 'records', ({ ctx }) => ({
+  shop: publicShop(ctx.shop), users: mine(db.users, ctx).map(publicUser),
+  products: mine(db.products, ctx), txns: mine(db.txns, ctx), log: mine(db.log, ctx)
+}));
+
+/* boss only: staff and settings */
+route('GET', '/api/staff', 'boss', ({ ctx }) => mine(db.users, ctx).filter(u => u.role !== 'boss').map(publicUser));
+route('POST', '/api/staff', 'boss', ({ ctx, b }) => {
+  const username = text(b.username, 40).toLowerCase();
+  need(/^[a-z0-9._-]{3,40}$/.test(username), 'Username: 3 or more letters or numbers, no spaces');
+  need(!mine(db.users, ctx).some(u => u.username === username), 'That username is taken');
+  need(['manager', 'worker'].includes(b.role), 'Choose manager or worker');
+  need(text(b.name), 'Name is required');
+  checkPassword(b.password);
+  const u = { id: id(), shopId: ctx.shop.id, role: b.role, name: text(b.name, 60), username, pass: hash(b.password), pin: b.role === 'manager' ? hash(checkPin(b.pin)) : null, active: true };
+  db.users.push(u); log(ctx, `Signed up ${u.role} ${u.name}`);
+  return publicUser(u);
+});
+route('PUT', '/api/staff/:id', 'boss', ({ ctx, b, params }) => {
+  const u = mine(db.users, ctx).find(x => x.id === params.id && x.role !== 'boss');
+  need(u, 'Staff member not found', 404);
+  if (b.password) checkPassword(b.password);
+  if (b.pin) { need(u.role === 'manager', 'Only managers have a PIN'); checkPin(b.pin); }
+  if (b.password) { u.pass = hash(b.password); for (const k of [...tries.keys()]) if (k.endsWith('|' + u.id)) tries.delete(k); }
+  if (b.pin) u.pin = hash(b.pin);
+  if (typeof b.active === 'boolean') u.active = b.active;
+  endSessions(u.id);
+  log(ctx, `Updated account of ${u.name}${typeof b.active === 'boolean' ? (b.active ? ' (turned on)' : ' (turned off)') : ' (new sign-in details)'}`);
+  return publicUser(u);
+});
+route('DELETE', '/api/staff/:id', 'boss', ({ ctx, params }) => {
+  const index = db.users.findIndex(u => u.shopId === ctx.shop.id && u.id === params.id && u.role !== 'boss');
+  need(index >= 0, 'Staff member not found', 404);
+  const [u] = db.users.splice(index, 1);
+  endSessions(u.id);
+  for (const k of [...tries.keys()]) if (k.endsWith('|' + u.id)) tries.delete(k);
+  // Transaction and audit rows retain the staff name recorded at the time,
+  // while this removes the account and all current access immediately.
+  log(ctx, `Deleted staff account for ${u.name}`);
+  return {};
+});
+route('PUT', '/api/settings', 'boss', ({ ctx, b }) => {
+  Object.assign(ctx.shop, shopSettings(b), {
+    managerCanAdd: !!b.managerCanAdd, managerCanPrice: !!b.managerCanPrice, managerCanDiscount: !!b.managerCanDiscount
+  });
+  log(ctx, 'Changed shop settings');
+  return {};
+});
+route('POST', '/api/store-lock', 'boss', ({ ctx, b }) => {
+  need(typeof b.locked === 'boolean', 'Choose whether to lock or open the store');
+  ctx.shop.locked = b.locked;
+  log(ctx, b.locked ? 'Locked the store for all managers and workers' : 'Opened the store for all managers and workers');
+  return { locked: ctx.shop.locked };
+});
+
+/* ---------- HTTP ---------- */
+const TYPES = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript', '.css': 'text/css', '.png': 'image/png', '.svg': 'image/svg+xml', '.webmanifest': 'application/manifest+json' };
+function send(res, status, body) {
+  res.writeHead(status, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
+  res.end(JSON.stringify(body));
+}
+function readBody(req) {
+  return new Promise((resolve, reject) => {
+    let size = 0; const chunks = [];
+    req.on('data', c => { size += c.length; if (size > 3e6) { reject(new Fail('Upload is too large', 413)); req.destroy(); } else chunks.push(c); });
+    req.on('end', () => {
+      try { const v = JSON.parse(Buffer.concat(chunks).toString() || '{}'); resolve(v && typeof v === 'object' ? v : {}); }
+      catch { reject(new Fail('Bad request')); }
+    });
+  });
+}
+function authenticate(req) {
+  const m = /(?:^|;\s*)mat=([a-f0-9]{64})/.exec(req.headers.cookie || '');
+  if (!m) return null;
+  const key = sha(m[1]); const session = db.sessions[key];
+  if (!session || session.expires < Date.now()) return null;
+  const user = db.users.find(u => u.id === session.userId && u.active);
+  return user && { key, session, user, shop: db.shops.find(s => s.id === user.shopId) };
+}
+
+const server = http.createServer(async (req, res) => {
+  const started = Date.now();
+  const requestId = crypto.randomBytes(6).toString('hex');
+  res.setHeader('X-Request-ID', requestId);
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.setHeader('X-Frame-Options', 'DENY');
+  res.setHeader('Referrer-Policy', 'same-origin');
+  res.setHeader('Permissions-Policy', 'camera=(self), geolocation=(), microphone=()');
+  res.setHeader('Content-Security-Policy', "default-src 'self'; img-src 'self' data: blob:; style-src 'self' 'unsafe-inline'; media-src 'self' blob:");
+  res.on('finish', () => {
+    // Structured operational logging, without cookies, passwords, tokens, or request bodies.
+    console.log(JSON.stringify({ at: new Date().toISOString(), level: 'info', requestId, method: req.method, path: req.url.split('?')[0], status: res.statusCode, durationMs: Date.now() - started }));
+  });
+  try {
+    const url = new URL(req.url, 'http://x');
+    if (req.method === 'GET' && url.pathname === '/health') {
+      return send(res, 200, { ok: true, service: 'mat-records', time: new Date().toISOString() });
+    }
+    if (url.pathname.startsWith('/photos/')) {
+      const ctx = authenticate(req); const name = path.basename(url.pathname);
+      const file = path.join(PHOTOS, name);
+      if (!ctx || !name.startsWith(ctx.shop.id + '-') || !fs.existsSync(file)) { res.writeHead(404); return res.end(); }
+      res.writeHead(200, { 'Content-Type': 'image/jpeg', 'Cache-Control': 'private, max-age=3600' });
+      return fs.createReadStream(file).pipe(res);
+    }
+    if (url.pathname.startsWith('/api/')) {
+      const parts = url.pathname.split('/'); const params = {};
+      const r = routes.find(r => r.method === req.method && r.parts.length === parts.length &&
+        r.parts.every((p, i) => p.startsWith(':') ? (params[p.slice(1)] = parts[i], true) : p === parts[i]));
+      need(r, 'Not found', 404);
+      // Requiring JSON blocks other websites from submitting forms to this one.
+      if (req.method !== 'GET') need((req.headers['content-type'] || '').startsWith('application/json'), 'Bad request', 415);
+      const b = req.method === 'GET' ? {} : await readBody(req);
+      let ctx = null;
+      if (r.access !== 'public') {
+        ctx = authenticate(req);
+        need(ctx, 'Please sign in', 401, 'signin');
+        if (r.access === 'lead') need(ctx.user.role !== 'worker', 'Not allowed for workers', 403);
+        if (r.access === 'boss' || r.access === 'records') need(ctx.user.role === 'boss', 'Only the boss can do this', 403);
+        if (r.access === 'records') need(ctx.session.unlockedUntil > Date.now(), 'Enter your password to open the records', 423, 'locked');
+        // Staff retain the ability to sign in and see the locked notice, but
+        // cannot create, edit, sell, or otherwise change business data.
+        if (ctx.shop.locked && ctx.user.role !== 'boss' && req.method !== 'GET' && url.pathname !== '/api/logout') {
+          throw new Fail('The boss has locked this store. You are signed in, but actions are disabled until it is opened.', 423, 'store_locked');
+        }
+      }
+      const out = r.fn({ ctx, b, res, req, params, query: url.searchParams });
+      if (req.method !== 'GET') save();
+      return send(res, 200, out);
+    }
+    let rel = url.pathname === '/' ? 'index.html' : url.pathname.slice(1);
+    const file = path.join(PUB, path.normalize(rel));
+    if (!file.startsWith(PUB + path.sep) || !fs.existsSync(file) || !fs.statSync(file).isFile()) { res.writeHead(404); return res.end('Not found'); }
+    res.writeHead(200, { 'Content-Type': TYPES[path.extname(file)] || 'application/octet-stream', 'Cache-Control': 'no-cache' });
+    fs.createReadStream(file).pipe(res);
+  } catch (e) {
+    if (!(e instanceof Fail)) console.error(e);
+    if (!res.headersSent) send(res, e.status || 500, { error: e instanceof Fail ? e.message : 'Something went wrong on the server', code: e.code });
+  }
+});
+server.listen(PORT, () => console.log(`MAT Records is running: open http://localhost:${PORT}`));
