@@ -5,6 +5,14 @@ const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
 
+// Dependency-free local environment loader. Hosting providers supply these
+// values directly, so this never overwrites an existing environment variable.
+const envFile = path.join(__dirname, '.env');
+if (fs.existsSync(envFile)) fs.readFileSync(envFile, 'utf8').split(/\r?\n/).forEach(line => {
+  const m = /^\s*([A-Z][A-Z0-9_]*)\s*=\s*(.*)\s*$/.exec(line);
+  if (m && !process.env[m[1]]) process.env[m[1]] = m[2].replace(/^['"]|['"]$/g, '');
+});
+
 const PORT = process.env.PORT || 3000;
 // Vercel functions cannot write beside deployed source files. This temporary
 // path makes the web app load there, but production records still require
@@ -17,12 +25,12 @@ fs.mkdirSync(PHOTOS, { recursive: true });
 fs.mkdirSync(path.join(DATA, 'backups'), { recursive: true });
 
 /* ---------- storage ---------- */
-let db = { shops: [], users: [], sessions: {}, products: [], txns: [], log: [], customers: [], inventory: [] };
+let db = { shops: [], users: [], sessions: {}, products: [], txns: [], log: [], customers: [], inventory: [], agreements: [] };
 // A damaged data file must stop the server, never be silently replaced.
 if (fs.existsSync(DB_FILE)) db = JSON.parse(fs.readFileSync(DB_FILE, 'utf8'));
 // Forward-compatible migration for stores created before inventory and customer
 // records were introduced. Existing records are preserved exactly as they are.
-for (const key of ['shops', 'users', 'products', 'txns', 'log', 'customers', 'inventory']) {
+for (const key of ['shops', 'users', 'products', 'txns', 'log', 'customers', 'inventory', 'agreements']) {
   if (!Array.isArray(db[key])) db[key] = [];
 }
 if (!db.sessions || typeof db.sessions !== 'object' || Array.isArray(db.sessions)) db.sessions = {};
@@ -65,6 +73,22 @@ function money(v, label = 'Amount') {
   const n = Number(v);
   need(v !== '' && v !== null && Number.isFinite(n) && n >= 0 && n <= 1e12, `${label} is not a valid amount`);
   return Math.round(n * 100);
+}
+async function creditDraft(ctx, b) {
+  const customer = text(b.customer, 80), item = text(b.item, 120), due = text(b.due, 30), notes = text(b.notes, 800);
+  const amount = money(b.amount, 'Credit amount');
+  need(customer && item && due, 'Customer, item, and payment due date are required');
+  const facts = `Business: ${ctx.shop.name}\nCustomer: ${customer}\nItem or service: ${item}\nCredit amount: ${ctx.shop.currency} ${(amount / 100).toFixed(2)}\nPayment due: ${due}\nExtra agreed details: ${notes || 'None'}`;
+  const fallback = `CREDIT SALE AGREEMENT\n\n${facts}\n\nThe customer confirms receipt of the item or service and agrees to pay the full stated credit amount by the due date. Any payment arrangement, late charge, return, cancellation, and applicable consumer-protection requirement must be written in the extra agreed details above or added by the business before signing. Both parties should keep a copy of this agreement.\n\nThis template is general business information, not legal advice. The business must review it and obtain local legal advice where needed.`;
+  if (!process.env.NVIDIA_API_KEY) return { text: fallback, ai: false, notice: 'AI is not configured. A safe review-required template was created.' };
+  const controller = new AbortController(), timer = setTimeout(() => controller.abort(), 15000);
+  try {
+    const response = await fetch('https://integrate.api.nvidia.com/v1/chat/completions', { method: 'POST', signal: controller.signal, headers: { Authorization: `Bearer ${process.env.NVIDIA_API_KEY}`, Accept: 'application/json', 'Content-Type': 'application/json' }, body: JSON.stringify({ model: process.env.NVIDIA_MODEL || 'meta/llama-3.1-8b-instruct', temperature: 0.2, max_tokens: 900, messages: [{ role: 'system', content: 'Draft plain-language credit sale agreements. Do not claim to be a lawyer or give jurisdiction-specific legal advice. Include only facts given, require business review, and finish with a short non-legal-advice notice.' }, { role: 'user', content: facts }] }) });
+    const json = await response.json().catch(() => ({}));
+    if (!response.ok || !text(json?.choices?.[0]?.message?.content, 6000)) throw new Error('AI provider unavailable');
+    return { text: text(json.choices[0].message.content, 6000), ai: true, notice: 'AI draft only. Review every term before signing.' };
+  } catch { return { text: fallback, ai: false, notice: 'AI was unavailable. A safe review-required template was created.' }; }
+  finally { clearTimeout(timer); }
 }
 
 /* ---------- attempt limits (stops password and PIN guessing) ---------- */
@@ -486,6 +510,20 @@ route('GET', '/api/inventory', 'lead', ({ ctx, query }) => {
   return mine(db.inventory, ctx).filter(m => !productId || m.productId === productId).sort((a, b) => b.at - a.at).slice(0, 500);
 });
 
+/* credit agreements: AI drafts are review-required and never legal advice */
+route('GET', '/api/agreements', 'lead', ({ ctx }) => mine(db.agreements, ctx).slice().reverse().map(a => ({ ...a, signatureUrl: a.signature ? `/photos/${a.signature}` : '' })));
+route('POST', '/api/agreements/draft', 'lead', async ({ ctx, b }) => creditDraft(ctx, b));
+route('POST', '/api/agreements', 'lead', ({ ctx, b }) => {
+  const customer = text(b.customer, 80), item = text(b.item, 120), due = text(b.due, 30), terms = text(b.terms, 6000);
+  const amount = money(b.amount, 'Credit amount');
+  need(customer && item && due && terms, 'Customer, item, due date, and reviewed agreement are required');
+  const signature = savePhoto(ctx.shop.id, b.signatureData);
+  need(signature, 'Customer signature is required before saving');
+  const agreement = { id: id(), shopId: ctx.shop.id, no: `AGR-${String((ctx.shop.counters.agreement = (ctx.shop.counters.agreement || 0) + 1)).padStart(5, '0')}`, customer, item, amount, due, terms, signature, at: Date.now(), by: ctx.user.name, companySigner: ctx.shop.name };
+  db.agreements.push(agreement); log(ctx, `Saved signed credit agreement ${agreement.no} for ${customer}`);
+  return { ...agreement, signatureUrl: `/photos/${signature}` };
+});
+
 /* selling */
 route('POST', '/api/txns', 'any', ({ ctx, b }) => {
   need(['sale', 'invoice', 'process', 'check'].includes(b.type), 'Unknown action');
@@ -690,7 +728,7 @@ const handler = async (req, res) => {
           throw new Fail('The boss has locked this store. You are signed in, but actions are disabled until it is opened.', 423, 'store_locked');
         }
       }
-      const out = r.fn({ ctx, b, res, req, params, query: url.searchParams });
+      const out = await r.fn({ ctx, b, res, req, params, query: url.searchParams });
       if (req.method !== 'GET') save();
       return send(res, 200, out);
     }

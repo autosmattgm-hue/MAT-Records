@@ -140,6 +140,14 @@ const Docs = (() => {
       { text: `Issued ${when(shop, Date.now())}`, size: 14, center: true }];
     return watermark(render(700, rows), shop.name);
   }
+  function agreement(shop, a) {
+    const rows = [...head(shop), { text: 'CREDIT SALE AGREEMENT', size: 26, bold: true, center: true }, { text: a.no, center: true }, { rule: true },
+      { text: 'Customer', right: a.customer }, { text: 'Item or service', right: a.item }, { text: 'Credit amount', right: fmt(shop, a.amount) }, { text: 'Payment due', right: a.due }, { rule: true },
+      ...String(a.terms).split(/\n+/).map(text => ({ text, size: 16 })), { rule: true },
+      { text: 'Customer signature: electronically captured and attached', size: 16 }, { text: `Company signature: digitally authorized by ${a.companySigner || shop.name}`, size: 16 },
+      { text: `Created ${when(shop, a.at)}`, size: 14, center: true }];
+    return watermark(render(794, rows), shop.name);
+  }
 
   // A one-page PDF holding the picture, written by hand so no outside library is needed.
   function pdfBlob(canvas) {
@@ -178,5 +186,5 @@ const Docs = (() => {
     return q.createSvgTag({ cellSize: 4, margin: 16, scalable: true });
   }
 
-  return { transaction, report, staffAccessCard, pdfBlob, download, qrSvg, fmt, when };
+  return { transaction, report, staffAccessCard, agreement, pdfBlob, download, qrSvg, fmt, when };
 })();

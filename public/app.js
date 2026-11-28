@@ -160,7 +160,7 @@ async function boot() {
 }
 function shell() {
   const tabs = [['dashboard', 'Home'], ['sell', 'New sale'], ['open', 'Invoices & pending'], ['receipts', 'Receipts'], ['products', 'Products'], ...(lead() ? [['customers', 'Customers']] : []),
-    ...(boss() ? [['records', 'Records 🔒'], ['staff', 'Staff'], ['settings', 'Settings']] : []), ['account', 'My account']]
+    ...(boss() ? [['records', 'Records 🔒'], ['staff', 'Staff'], ['settings', 'Settings']] : []), ...(lead() ? [['agreements', 'Credit agreements']] : []), ['account', 'My account']]
     .filter(t => (t[0] !== 'products' || lead()) && (!me.shop.locked || boss() || ['dashboard', 'account'].includes(t[0])));
   $('#app').innerHTML = `<header><div class="inner"><div class="row between">
       <div class="brand"><img src="/icon-192.png" alt=""><div><div>MAT Records</div><div class="small muted">${esc(me.shop.name)} · ${esc(me.user.name)} <span class="badge">${esc(me.user.role)}</span></div></div></div>
@@ -175,7 +175,7 @@ async function go(name) {
   document.querySelectorAll('[data-tab]').forEach(b => b.classList.toggle('on', b.dataset.tab === name));
   $('main').innerHTML = '<p class="muted">Loading…</p>';
   $('#cartbar').innerHTML = '';
-  await ({ dashboard: viewDashboard, sell: viewSell, open: viewOpen, receipts: () => viewDocuments('sale'), products: viewProducts, customers: viewCustomers, records: viewRecords, staff: viewStaff, settings: viewSettings, account: viewAccount })[name]();
+  await ({ dashboard: viewDashboard, sell: viewSell, open: viewOpen, receipts: () => viewDocuments('sale'), products: viewProducts, customers: viewCustomers, records: viewRecords, staff: viewStaff, settings: viewSettings, agreements: viewAgreements, account: viewAccount })[name]();
 }
 
 /* ---------- role-aware operational dashboard ---------- */
@@ -290,10 +290,11 @@ function showDocument(t) {
 }
 function docModal(title, canvas, file) {
   const url = canvas.toDataURL('image/png');
-  const m = modal(title, `<div class="row"><button class="primary" id="doprint">Print</button><button id="dopng">Save as picture</button><button id="dopdf">Save as PDF</button></div><img class="docimg" src="${url}" alt="${esc(title)} document">`);
+  const m = modal(title, `<div class="row"><button class="primary" id="doprint">Print</button><button id="dopng">Save as picture</button><button id="dopdf">Save as PDF</button><button id="dodoc">Save as Word document</button></div><img class="docimg" src="${url}" alt="${esc(title)} document">`);
   on('#doprint', () => printHtml(`<img src="${url}" alt="">`), m);
   on('#dopng', () => new Promise(ok => canvas.toBlob(b => { Docs.download(b, file + '.png'); ok(); })), m);
   on('#dopdf', () => Docs.download(Docs.pdfBlob(canvas), file + '.pdf'), m);
+  on('#dodoc', () => Docs.download(new Blob([`<!doctype html><html><head><meta charset="utf-8"><title>${esc(title)}</title></head><body><img src="${url}" style="max-width:100%" alt="${esc(title)}"></body></html>`], { type: 'application/msword' }), file + '.doc'), m);
 }
 function showStaffAccessCard(staff, password, reset) {
   const canvas = Docs.staffAccessCard(me.shop, { ...staff, password, loginUrl: location.origin + '/' });
@@ -522,6 +523,27 @@ function labels(list) {
 }
 
 /* ---------- customer book and stock audit ---------- */
+async function viewAgreements() {
+  const agreements = await api('/api/agreements');
+  $('main').innerHTML = `<div class="row between"><div><h1>Credit agreements</h1><p class="muted">AI drafts are review-required and are not legal advice.</p></div><button class="primary" id="newagreement">Create agreement</button></div><div style="margin-top:1rem">${agreements.map(a => `<div class="card"><div class="row between"><div><b>${esc(a.no)}</b><div class="small muted">${esc(a.customer)} · ${esc(a.item)} · due ${esc(a.due)}</div></div><b>${money(a.amount)}</b></div><div class="row"><button data-agreement="${a.id}">Open / print / download</button>${a.signatureUrl ? `<a class="btn" href="${esc(a.signatureUrl)}" target="_blank" rel="noopener">Customer signature</a>` : ''}</div></div>`).join('') || '<div class="card"><p class="muted">No credit agreements yet.</p></div>'}</div>`;
+  on('[data-agreement]', el => { const a = agreements.find(x => x.id === el.dataset.agreement); docModal(a.no, Docs.agreement(me.shop, a), `${me.shop.name}-${a.no}`.replace(/[^\w-]+/g, '_')); });
+  on('#newagreement', () => agreementForm());
+}
+function agreementForm() {
+  const m = modal('Create credit agreement', `<p class="muted small">Review every term before the customer signs. This tool provides general information, not legal advice.</p><form><div class="two">${field('Customer name', 'customer', 'required')}${field('Item or service on credit', 'item', 'required')}${field('Credit amount', 'amount', 'type="number" min="0" step="0.01" required')}${field('Payment due date', 'due', 'type="date" required')}</div>${field('Extra agreed details <span class="muted">(optional)</span>', 'notes')}<button type="button" id="draftagreement">Ask AI to explain and draft</button><label>Reviewable agreement terms<textarea name="terms" rows="12" required placeholder="Use Ask AI to draft terms, then review and edit them."></textarea></label><button type="button" id="signcustomer">Customer signature</button><p class="small muted" id="signaturestate">Customer signature is required before saving.</p><button class="primary" type="submit">Save signed agreement</button></form>`);
+  let signatureData = '';
+  on('#draftagreement', async () => { const v = Object.fromEntries(new FormData(m.querySelector('form'))); const draft = await api('/api/agreements/draft', 'POST', v); m.querySelector('[name=terms]').value = draft.text; toast(draft.notice, !draft.ai); }, m);
+  on('#signcustomer', () => {
+    const s = document.createElement('div'); s.className = 'back'; s.innerHTML = `<div class="box" role="dialog" aria-modal="true" aria-label="Customer signature"><div class="row between"><h2>Customer signature</h2><button type="button" id="closesignature">Close</button></div><p class="muted small">Ask the customer to sign in the box using a finger or mouse.</p><canvas id="signaturepad" width="700" height="300" style="width:100%;height:180px;background:#fff;border:1px solid #999;border-radius:8px;touch-action:none"></canvas><div class="row"><button type="button" id="clearsignature">Clear</button><button type="button" class="primary" id="usesignature">Use signature</button></div></div>`; $('#modal').appendChild(s);
+    const c = s.querySelector('#signaturepad'), x = c.getContext('2d'); x.lineWidth = 5; x.lineCap = 'round'; let down = false, marks = 0;
+    const point = e => { const r = c.getBoundingClientRect(), p = e.touches ? e.touches[0] : e; return [(p.clientX - r.left) * c.width / r.width, (p.clientY - r.top) * c.height / r.height]; };
+    c.onpointerdown = e => { down = true; c.setPointerCapture(e.pointerId); const p = point(e); x.beginPath(); x.moveTo(...p); marks++; };
+    c.onpointermove = e => { if (!down) return; x.lineTo(...point(e)); x.stroke(); marks++; }; c.onpointerup = () => down = false;
+    on('#closesignature', () => s.remove(), s); on('#clearsignature', () => { x.clearRect(0, 0, c.width, c.height); marks = 0; }, s);
+    on('#usesignature', () => { if (marks < 4) throw new Error('Please sign in the box first'); signatureData = c.toDataURL('image/jpeg', .85); s.remove(); m.querySelector('#signaturestate').textContent = 'Customer signature captured. You can now save the agreement.'; }, s);
+  }, m);
+  onSubmit(m.querySelector('form'), async v => { if (!signatureData) throw new Error('Capture the customer signature before saving'); const a = await api('/api/agreements', 'POST', { ...v, signatureData }); closeModal(); await go('agreements'); docModal(a.no, Docs.agreement(me.shop, a), `${me.shop.name}-${a.no}`.replace(/[^\w-]+/g, '_')); });
+}
 async function viewCustomers() {
   const customers = await api('/api/customers');
   const card = c => `<div class="card"><div class="row between"><div><b>${esc(c.name)}</b><div class="small muted">${esc(c.phone || c.email || 'No contact saved')}</div></div><div class="right"><b>${money(c.totalSpent)}</b><span class="small muted">${c.salesCount} purchase${c.salesCount === 1 ? '' : 's'}</span></div></div>${c.notes ? `<p class="small muted">${esc(c.notes)}</p>` : ''}<div class="row"><button data-edit-customer="${c.id}">Edit</button>${boss() ? `<button class="danger" data-delete-customer="${c.id}">Delete customer</button>` : ''}</div></div>`;
