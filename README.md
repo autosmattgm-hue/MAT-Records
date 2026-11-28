@@ -54,9 +54,9 @@ The `.gitignore` excludes the private `data/` directory, including records, staf
 
 ### Vercel note
 
-Vercel is excellent for the public PWA files, but this application also has a stateful Node server that writes records and photos to disk. Standard Vercel functions have an ephemeral filesystem, so they are **not safe for production MAT Records data**. Deploy this repository to a Node host with a persistent volume (Railway, Render with a disk, Fly.io volume, or your own server), then install that secure URL as the mobile app.
+This repository includes a Vercel function adapter so the page and PWA files can load after a Vercel redeploy. Vercel functions have an ephemeral filesystem, however, so records, logins, photos, and backups created there can disappear or differ between function instances. It is suitable only for a preview of the interface, never a live shop.
 
-Do not deploy this version to Vercel as a live shop system until the storage layer is migrated to a managed database and object storage. That migration is a separate backend change, not a Vercel setting.
+For production, deploy the same repository to a Node host with a persistent volume (Railway, Render with a disk, Fly.io volume, or your own server), set `DATA_DIR` to that volume, and then install that secure URL as the mobile app. Do not use Vercel for live shop data until storage is migrated to a managed database and object storage.
 
 ## 5. Who can do what
 | Action | Boss | Manager | Worker |

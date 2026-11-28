@@ -6,7 +6,10 @@ const path = require('path');
 const crypto = require('crypto');
 
 const PORT = process.env.PORT || 3000;
-const DATA = process.env.DATA_DIR || path.join(__dirname, 'data');
+// Vercel functions cannot write beside deployed source files. This temporary
+// path makes the web app load there, but production records still require
+// DATA_DIR on a persistent disk or a managed database.
+const DATA = process.env.DATA_DIR || (process.env.VERCEL ? path.join('/tmp', 'mat-records-data') : path.join(__dirname, 'data'));
 const PUB = path.join(__dirname, 'public');
 const DB_FILE = path.join(DATA, 'db.json');
 const PHOTOS = path.join(DATA, 'photos');
@@ -641,7 +644,7 @@ function authenticate(req) {
   return user && { key, session, user, shop: db.shops.find(s => s.id === user.shopId) };
 }
 
-const server = http.createServer(async (req, res) => {
+const handler = async (req, res) => {
   const started = Date.now();
   const requestId = crypto.randomBytes(6).toString('hex');
   res.setHeader('X-Request-ID', requestId);
@@ -700,5 +703,7 @@ const server = http.createServer(async (req, res) => {
     if (!(e instanceof Fail)) console.error(e);
     if (!res.headersSent) send(res, e.status || 500, { error: e instanceof Fail ? e.message : 'Something went wrong on the server', code: e.code });
   }
-});
-server.listen(PORT, () => console.log(`MAT Records is running: open http://localhost:${PORT}`));
+};
+const server = http.createServer(handler);
+if (require.main === module) server.listen(PORT, () => console.log(`MAT Records is running: open http://localhost:${PORT}`));
+module.exports = handler;
