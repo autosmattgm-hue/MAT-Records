@@ -83,7 +83,7 @@ async function creditDraft(ctx, b) {
   if (!process.env.NVIDIA_API_KEY) return { text: fallback, ai: false, notice: 'AI is not configured. A safe review-required template was created.' };
   const controller = new AbortController(), timer = setTimeout(() => controller.abort(), 20000);
   try {
-    const response = await fetch('https://integrate.api.nvidia.com/v1/chat/completions', { method: 'POST', signal: controller.signal, headers: { Authorization: `Bearer ${process.env.NVIDIA_API_KEY}`, Accept: 'application/json', 'Content-Type': 'application/json' }, body: JSON.stringify({ model: process.env.NVIDIA_MODEL || 'nvidia/nemotron-3.5-lightning-30b-a3b', temperature: 0.2, max_tokens: 900, messages: [{ role: 'system', content: 'Draft plain-language credit sale agreements. Do not claim to be a lawyer or give jurisdiction-specific legal advice. Include only facts given, require business review, and finish with a short non-legal-advice notice.' }, { role: 'user', content: facts }] }) });
+    const response = await fetch('https://integrate.api.nvidia.com/v1/chat/completions', { method: 'POST', signal: controller.signal, headers: { Authorization: `Bearer ${process.env.NVIDIA_API_KEY}`, Accept: 'application/json', 'Content-Type': 'application/json' }, body: JSON.stringify({ model: process.env.NVIDIA_MODEL || 'nvidia/nemotron-3.5-bolt-e4b', temperature: 0.2, max_tokens: 900, messages: [{ role: 'system', content: 'Draft plain-language credit sale agreements. Do not claim to be a lawyer or give jurisdiction-specific legal advice. Include only facts given, require business review, and finish with a short non-legal-advice notice.' }, { role: 'user', content: facts }] }) });
     const json = await response.json().catch(() => ({}));
     if (!response.ok || !text(json?.choices?.[0]?.message?.content, 6000)) throw new Error('AI provider unavailable');
     return { text: text(json.choices[0].message.content, 6000), ai: true, notice: 'AI draft only. Review every term before signing.' };
@@ -283,7 +283,16 @@ route('POST', '/api/register', 'public', ({ b, res, req }) => {
   const user = { id: id(), shopId: shop.id, role: 'boss', name: text(b.ownerName, 60), username: '', pass: hash(b.password), pin: hash(b.pin), active: true };
   db.shops.push(shop); db.users.push(user);
   startSession(res, req, user);
-  return { shopCode: code };
+  // Registration must be all-or-nothing. Without this guard, a disk error
+  // could leave an in-memory account behind and make a retry look duplicated.
+  try { save(); }
+  catch {
+    db.shops = db.shops.filter(s => s.id !== shop.id);
+    db.users = db.users.filter(u => u.id !== user.id);
+    endSessions(user.id);
+    throw new Fail('Your account could not be saved. Please retry in a moment.', 503);
+  }
+  return { shopCode: code, _persisted: true };
 });
 
 function findAccount(b) {
@@ -512,7 +521,7 @@ route('GET', '/api/inventory', 'lead', ({ ctx, query }) => {
 
 /* credit agreements: AI drafts are review-required and never legal advice */
 route('GET', '/api/agreements', 'lead', ({ ctx }) => mine(db.agreements, ctx).slice().reverse().map(a => ({ ...a, signatureUrl: a.signature ? `/photos/${a.signature}` : '' })));
-route('GET', '/api/agreements/ai-status', 'lead', () => ({ configured: Boolean(process.env.NVIDIA_API_KEY), provider: 'NVIDIA NIM', model: process.env.NVIDIA_MODEL || 'nvidia/nemotron-3.5-lightning-30b-a3b' }));
+route('GET', '/api/agreements/ai-status', 'lead', () => ({ configured: Boolean(process.env.NVIDIA_API_KEY), provider: 'NVIDIA NIM', model: process.env.NVIDIA_MODEL || 'nvidia/nemotron-3.5-bolt-e4b' }));
 route('POST', '/api/agreements/draft', 'lead', async ({ ctx, b }) => creditDraft(ctx, b));
 route('POST', '/api/agreements', 'lead', ({ ctx, b }) => {
   const customer = text(b.customer, 80), item = text(b.item, 120), due = text(b.due, 30), terms = text(b.terms, 6000);
@@ -730,7 +739,9 @@ const handler = async (req, res) => {
         }
       }
       const out = await r.fn({ ctx, b, res, req, params, query: url.searchParams });
-      if (req.method !== 'GET') save();
+      const persisted = out && out._persisted === true;
+      if (persisted) delete out._persisted;
+      if (req.method !== 'GET' && !persisted) save();
       return send(res, 200, out);
     }
     let rel = url.pathname === '/' ? 'index.html' : url.pathname.slice(1);

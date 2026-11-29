@@ -158,6 +158,9 @@ const Docs = (() => {
     if (signatureImage && box) {
       const c = canvas.getContext('2d'), scale = 2;
       c.save();
+      // render() leaves this context scaled. Reset it before drawing in
+      // physical pixels, otherwise the signature is pushed outside its box.
+      c.setTransform(1, 0, 0, 1, 0, 0);
       c.drawImage(signatureImage, (box.x + 10) * scale, (box.y + 8) * scale, (box.width - 20) * scale, (box.height - 16) * scale);
       c.restore();
     }
