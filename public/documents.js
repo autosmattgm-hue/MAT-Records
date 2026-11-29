@@ -20,9 +20,15 @@ const Docs = (() => {
       }
       out.push(cur); return out;
     }
-    const ops = []; let y = pad;
+    const ops = [], boxes = {}; let y = pad;
     for (const r of rows) {
       if (r.rule) { const at = y + 8; ops.push(c => { c.fillStyle = '#999'; c.fillRect(pad, at, width - pad * 2, 1); }); y += 20; continue; }
+      if (r.signatureBox) {
+        const height = r.height || 96;
+        boxes[r.signatureBox] = { x: pad, y, width: width - pad * 2, height };
+        ops.push(c => { c.strokeStyle = '#778'; c.lineWidth = 1; c.strokeRect(pad, y, width - pad * 2, height); });
+        y += height + 8; continue;
+      }
       const f = font(r), h = Math.round((r.size || 20) * 1.4);
       probe.font = f;
       const rw = r.right ? probe.measureText(r.right).width : 0;
@@ -44,6 +50,7 @@ const Docs = (() => {
     const c = canvas.getContext('2d');
     c.scale(scale, scale); c.fillStyle = '#fff'; c.fillRect(0, 0, width, y + pad); c.textBaseline = 'top';
     ops.forEach(op => op(c));
+    canvas.documentBoxes = boxes;
     return canvas;
   }
 
@@ -140,13 +147,21 @@ const Docs = (() => {
       { text: `Issued ${when(shop, Date.now())}`, size: 14, center: true }];
     return watermark(render(700, rows), shop.name);
   }
-  function agreement(shop, a) {
+  function agreement(shop, a, signatureImage) {
     const rows = [...head(shop), { text: 'CREDIT SALE AGREEMENT', size: 26, bold: true, center: true }, { text: a.no, center: true }, { rule: true },
       { text: 'Customer', right: a.customer }, { text: 'Item or service', right: a.item }, { text: 'Credit amount', right: fmt(shop, a.amount) }, { text: 'Payment due', right: a.due }, { rule: true },
       ...String(a.terms).split(/\n+/).map(text => ({ text, size: 16 })), { rule: true },
-      { text: 'Customer signature: electronically captured and attached', size: 16 }, { text: `Company signature: digitally authorized by ${a.companySigner || shop.name}`, size: 16 },
+      { text: 'Customer signature', size: 16, bold: true }, { signatureBox: 'customer', height: 100 },
+      { text: `Company signature: digitally authorized by ${a.companySigner || shop.name}`, size: 16 },
       { text: `Created ${when(shop, a.at)}`, size: 14, center: true }];
-    return watermark(render(794, rows), shop.name);
+    const canvas = render(794, rows), box = canvas.documentBoxes.customer;
+    if (signatureImage && box) {
+      const c = canvas.getContext('2d'), scale = 2;
+      c.save();
+      c.drawImage(signatureImage, (box.x + 10) * scale, (box.y + 8) * scale, (box.width - 20) * scale, (box.height - 16) * scale);
+      c.restore();
+    }
+    return watermark(canvas, shop.name);
   }
 
   // A one-page PDF holding the picture, written by hand so no outside library is needed.

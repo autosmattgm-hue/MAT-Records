@@ -5,7 +5,7 @@ const store = {
   get(k) { try { return localStorage.getItem(k); } catch { return null; } },
   set(k, v) { try { localStorage.setItem(k, v); } catch {} }
 };
-let me = null, products = [], tab = 'dashboard', cart = new Map(), search = '', installEvent = null, stopCamera = null, snoozed = '', recRange = null;
+let me = null, products = [], tab = 'dashboard', cart = new Map(), search = '', installEvent = null, stopCamera = null, snoozed = '', recRange = null, offlineScope = '', offlineUnlocked = false;
 let pendingScan = new URLSearchParams(location.search).get('p');
 const money = c => esc(Docs.fmt(me.shop, c));
 const boss = () => me.user.role === 'boss';
@@ -37,13 +37,49 @@ async function api(url, method = 'GET', body) {
   let res;
   try {
     res = await fetch(url, { method, headers: body ? { 'Content-Type': 'application/json' } : {}, body: body ? JSON.stringify(body) : undefined });
-  } catch { connectionStatus(); throw new Error('No connection to the server. Your unsaved changes have not been recorded. Reconnect and try again.'); }
+  } catch {
+    connectionStatus();
+    if (method === 'GET') {
+      const cached = await OfflineStore.get(offlineScope, url) || (url === '/api/me' && await OfflineStore.getMeta('lastMe'));
+      if (cached) return cached;
+      throw new Error('This information has not been downloaded to this device yet. Connect once, then it will be available offline.');
+    }
+    const canQueue = me && offlineScope && !['/api/logout', '/api/login', '/api/register', '/api/recover', '/api/unlock', '/api/lock', '/api/agreements/draft'].includes(url);
+    if (!canQueue) throw new Error('This action needs a connection to the server.');
+    await OfflineStore.enqueue({ scope: offlineScope, url, method, body }); updateSyncStatus();
+    return { offlineQueued: true, type: body?.type, no: 'OFFLINE-SAVED' };
+  }
   const data = await res.json().catch(() => ({ error: 'The server sent an unreadable reply' }));
   if (!res.ok) {
     if (data.code === 'signin' && me) { me = null; cart.clear(); closeModal(); showAuth('login'); }
     throw Object.assign(new Error(data.error || 'Request failed'), { code: data.code });
   }
+  if (method === 'GET') {
+    if (url === '/api/me' && data?.shop?.id && data?.user?.id) {
+      offlineScope = `${data.shop.id}:${data.user.id}`;
+      await OfflineStore.setMeta('lastMe', data); await OfflineStore.setMeta('lastScope', offlineScope);
+    }
+    if (offlineScope) await OfflineStore.put(offlineScope, url, data);
+  }
   return data;
+}
+async function updateSyncStatus() {
+  const badge = $('#offline-sync'); if (!badge || !offlineScope) return;
+  const count = (await OfflineStore.queued(offlineScope)).length;
+  badge.hidden = !count; badge.textContent = count ? `${count} change${count === 1 ? '' : 's'} waiting to sync` : '';
+}
+async function syncOfflineChanges() {
+  if (!navigator.onLine || !offlineScope) return;
+  try { const count = await OfflineStore.flush(offlineScope); if (count) toast(`${count} offline change${count === 1 ? '' : 's'} synchronized.`); }
+  catch (e) { toast(e.message, true); }
+  finally { updateSyncStatus(); }
+}
+async function prepareOfflineData() {
+  if (!navigator.onLine || !me || !offlineScope) return;
+  const urls = ['/api/dashboard', '/api/products', '/api/open', '/api/documents?type=sale', '/api/documents?type=invoice'];
+  if (lead()) urls.push('/api/customers', '/api/inventory', '/api/agreements');
+  if (boss()) urls.push('/api/staff');
+  await Promise.allSettled(urls.map(url => api(url)));
 }
 // Runs an action, shows any error, and blocks double taps.
 async function run(fn, button) {
@@ -58,6 +94,30 @@ function onSubmit(form, fn) {
 const field = (label, name, attrs = '', value = '') => `<label>${label}<input name="${name}" value="${esc(value)}" ${attrs}></label>`;
 const pinAttrs = 'type="password" inputmode="numeric" pattern="\\d{6}" maxlength="6" autocomplete="off"';
 const passAttrs = 'type="password" minlength="8" autocomplete="new-password"';
+const to64 = bytes => btoa(String.fromCharCode(...new Uint8Array(bytes)));
+const from64 = value => Uint8Array.from(atob(value), c => c.charCodeAt(0));
+async function passwordVerifier(password, salt) {
+  const key = await crypto.subtle.importKey('raw', new TextEncoder().encode(password), 'PBKDF2', false, ['deriveBits']);
+  return to64(await crypto.subtle.deriveBits({ name: 'PBKDF2', salt: from64(salt), iterations: 210000, hash: 'SHA-256' }, key, 256));
+}
+async function rememberOfflineUnlock(password) {
+  if (!offlineScope || !crypto.subtle || !password) return;
+  const salt = crypto.getRandomValues(new Uint8Array(16));
+  await OfflineStore.setMeta(`unlock:${offlineScope}`, { salt: to64(salt), verifier: await passwordVerifier(password, to64(salt)) });
+}
+async function offlineGate() {
+  if (navigator.onLine || offlineUnlocked) return true;
+  const record = await OfflineStore.getMeta(`unlock:${offlineScope}`);
+  if (!record) return false;
+  return new Promise(resolve => {
+    $('#app').innerHTML = `<div class="auth"><div class="brand"><img src="/icon-192.png" alt="">MAT Records</div><div class="card"><h1>Unlock offline data</h1><p class="muted">This device has downloaded data for ${esc(me.shop.name)}. Enter the last account password used on this device.</p><form>${field('Password', 'password', 'type="password" required autocomplete="current-password"')}<button class="primary" type="submit">Unlock offline app</button></form><p class="small muted">You must connect once to sign in on a new device or after changing this account password.</p></div></div>`;
+    onSubmit($('#app form'), async v => {
+      const test = await passwordVerifier(v.password, record.salt);
+      if (test !== record.verifier) throw new Error('That password does not unlock this offline data');
+      offlineUnlocked = true; resolve(true);
+    });
+  });
+}
 
 function modal(title, html) {
   closeModal();
@@ -133,10 +193,11 @@ function showAuth(mode) {
       const { shopCode } = await api('/api/register', 'POST', v);
       store.set('mat-shop', v.email);
       await boot();
+      await rememberOfflineUnlock(v.password);
       modal('Your shop is ready', `<p>Your shop registration code:</p><p class="code">${esc(shopCode)}</p>
         <p>Managers and workers type this code to sign in. Go to <b>Staff</b> to sign them up. You can find the code there again.</p>`);
     } else if (mode === 'login') {
-      await api('/api/login', 'POST', v); store.set('mat-shop', v.shop); await boot();
+      await api('/api/login', 'POST', v); store.set('mat-shop', v.shop); await boot(); await rememberOfflineUnlock(v.password);
     } else {
       await api('/api/recover', 'POST', v); showAuth('login'); toast('Password changed. Sign in with the new one.');
     }
@@ -152,8 +213,16 @@ async function boot() {
     $('#app').innerHTML = `<div class="center"><p>${esc(e.message)}</p><button class="primary" id="retry">Try again</button></div>`;
     $('#retry').onclick = boot; return;
   }
+  offlineScope = offlineScope || (me?.shop?.id && me?.user?.id ? `${me.shop.id}:${me.user.id}` : '') || await OfflineStore.getMeta('lastScope') || '';
+  if (!await offlineGate()) {
+    me = null;
+    $('#app').innerHTML = `<div class="auth"><div class="card"><h1>Offline sign-in needs setup</h1><p class="muted">Connect to the internet and sign in once on this device. MAT Records will then download your permitted data and enable secure offline access.</p></div></div>`;
+    return;
+  }
   tab = 'dashboard'; cart.clear(); search = ''; recRange = null; snoozed = '';
+  await syncOfflineChanges();
   products = await api('/api/products');
+  await prepareOfflineData();
   closeModal(); shell(); await go('dashboard');
   if (pendingScan) { const code = pendingScan; pendingScan = null; history.replaceState(null, '', '/'); found(code); }
   else checkDayEnd();
@@ -164,10 +233,12 @@ function shell() {
     .filter(t => (t[0] !== 'products' || lead()) && (!me.shop.locked || boss() || ['dashboard', 'account'].includes(t[0])));
   $('#app').innerHTML = `<header><div class="inner"><div class="row between">
       <div class="brand"><img src="/icon-192.png" alt=""><div><div>MAT Records</div><div class="small muted">${esc(me.shop.name)} · ${esc(me.user.name)} <span class="badge">${esc(me.user.role)}</span></div></div></div>
-      <div class="row">${themeSelect()}<button id="logout">Sign out</button></div></div>
+      <div class="row"><span class="badge" id="offline-sync" hidden></span><button id="syncnow" title="Download permitted data and send saved offline changes">Sync</button>${themeSelect()}<button id="logout">Sign out</button></div></div>
     <nav>${tabs.map(([k, n]) => `<button data-tab="${k}">${n}</button>`).join('')}</nav></div></header><main></main><div id="cartbar"></div>`;
   on('[data-tab]', el => go(el.dataset.tab));
   on('#logout', async () => { await api('/api/logout', 'POST', {}); me = null; cart.clear(); showAuth('login'); });
+  on('#syncnow', async () => { await syncOfflineChanges(); await prepareOfflineData(); toast('This device has been synchronized.'); });
+  updateSyncStatus();
 }
 async function go(name) {
   if (tab === 'records' && name !== 'records' && boss()) await api('/api/lock', 'POST', {});
@@ -284,6 +355,7 @@ function productActions(p) {
   on('#tocart', () => { addToCart(p.id, qty()); closeModal(); }, m);
 }
 function showDocument(t) {
+  if (t.offlineQueued) { toast('Saved offline. It will sync and receive its final receipt or invoice number when connected.'); return; }
   const canvas = Docs.transaction(me.shop, t);
   const title = { sale: 'Sale saved', invoice: 'Invoice created', process: 'Saved as in process', check: 'Price check' }[t.type];
   docModal(boss() && tab === 'records' ? t.no : title, canvas, `${me.shop.name}-${t.no}`.replace(/[^\w-]+/g, '_'));
@@ -526,12 +598,28 @@ function labels(list) {
 async function viewAgreements() {
   const agreements = await api('/api/agreements');
   $('main').innerHTML = `<div class="row between"><div><h1>Credit agreements</h1><p class="muted">AI drafts are review-required and are not legal advice.</p></div><button class="primary" id="newagreement">Create agreement</button></div><div style="margin-top:1rem">${agreements.map(a => `<div class="card"><div class="row between"><div><b>${esc(a.no)}</b><div class="small muted">${esc(a.customer)} · ${esc(a.item)} · due ${esc(a.due)}</div></div><b>${money(a.amount)}</b></div><div class="row"><button data-agreement="${a.id}">Open / print / download</button>${a.signatureUrl ? `<a class="btn" href="${esc(a.signatureUrl)}" target="_blank" rel="noopener">Customer signature</a>` : ''}</div></div>`).join('') || '<div class="card"><p class="muted">No credit agreements yet.</p></div>'}</div>`;
-  on('[data-agreement]', el => { const a = agreements.find(x => x.id === el.dataset.agreement); docModal(a.no, Docs.agreement(me.shop, a), `${me.shop.name}-${a.no}`.replace(/[^\w-]+/g, '_')); });
+  on('[data-agreement]', async el => { const a = agreements.find(x => x.id === el.dataset.agreement); await openAgreementDocument(a); });
   on('#newagreement', () => agreementForm());
 }
+function documentImage(source) {
+  return new Promise((resolve, reject) => {
+    const image = new Image();
+    image.onload = () => resolve(image); image.onerror = () => reject(new Error('The saved signature image could not be loaded.'));
+    image.src = source;
+  });
+}
+async function openAgreementDocument(agreement, signatureData = '') {
+  let signatureImage = null;
+  if (signatureData || agreement.signatureUrl) {
+    try { signatureImage = await documentImage(signatureData || agreement.signatureUrl); }
+    catch (error) { toast(error.message, true); }
+  }
+  docModal(agreement.no, Docs.agreement(me.shop, agreement, signatureImage), `${me.shop.name}-${agreement.no}`.replace(/[^\w-]+/g, '_'));
+}
 function agreementForm() {
-  const m = modal('Create credit agreement', `<p class="muted small">Review every term before the customer signs. This tool provides general information, not legal advice.</p><form><div class="two">${field('Customer name', 'customer', 'required')}${field('Item or service on credit', 'item', 'required')}${field('Credit amount', 'amount', 'type="number" min="0" step="0.01" required')}${field('Payment due date', 'due', 'type="date" required')}</div>${field('Extra agreed details <span class="muted">(optional)</span>', 'notes')}<button type="button" id="draftagreement">Ask AI to explain and draft</button><label>Reviewable agreement terms<textarea name="terms" rows="12" required placeholder="Use Ask AI to draft terms, then review and edit them."></textarea></label><button type="button" id="signcustomer">Customer signature</button><p class="small muted" id="signaturestate">Customer signature is required before saving.</p><button class="primary" type="submit">Save signed agreement</button></form>`);
+  const m = modal('Create credit agreement', `<p class="muted small">Review every term before the customer signs. This tool provides general information, not legal advice.</p><p class="small muted" id="aistatus">Checking secure AI connection…</p><form><div class="two">${field('Customer name', 'customer', 'required')}${field('Item or service on credit', 'item', 'required')}${field('Credit amount', 'amount', 'type="number" min="0" step="0.01" required')}${field('Payment due date', 'due', 'type="date" required')}</div>${field('Extra agreed details <span class="muted">(optional)</span>', 'notes')}<button type="button" id="draftagreement">Ask AI to explain and draft</button><label>Reviewable agreement terms<textarea name="terms" rows="12" required placeholder="Use Ask AI to draft terms, then review and edit them."></textarea></label><button type="button" id="signcustomer">Customer signature</button><p class="small muted" id="signaturestate">Customer signature is required before saving.</p><button class="primary" type="submit">Save signed agreement</button></form>`);
   let signatureData = '';
+  api('/api/agreements/ai-status').then(status => { const target = m.querySelector('#aistatus'); if (target) target.textContent = status.configured ? `NVIDIA AI is configured (${status.model}). Each draft still needs your review.` : 'AI setup needed: add a new NVIDIA_API_KEY to the server environment, then restart the server.'; }).catch(() => { const target = m.querySelector('#aistatus'); if (target) target.textContent = 'AI status is unavailable while offline.'; });
   on('#draftagreement', async () => { const v = Object.fromEntries(new FormData(m.querySelector('form'))); const draft = await api('/api/agreements/draft', 'POST', v); m.querySelector('[name=terms]').value = draft.text; toast(draft.notice, !draft.ai); }, m);
   on('#signcustomer', () => {
     const s = document.createElement('div'); s.className = 'back'; s.innerHTML = `<div class="box" role="dialog" aria-modal="true" aria-label="Customer signature"><div class="row between"><h2>Customer signature</h2><button type="button" id="closesignature">Close</button></div><p class="muted small">Ask the customer to sign in the box using a finger or mouse.</p><canvas id="signaturepad" width="700" height="300" style="width:100%;height:180px;background:#fff;border:1px solid #999;border-radius:8px;touch-action:none"></canvas><div class="row"><button type="button" id="clearsignature">Clear</button><button type="button" class="primary" id="usesignature">Use signature</button></div></div>`; $('#modal').appendChild(s);
@@ -542,7 +630,7 @@ function agreementForm() {
     on('#closesignature', () => s.remove(), s); on('#clearsignature', () => { x.clearRect(0, 0, c.width, c.height); marks = 0; }, s);
     on('#usesignature', () => { if (marks < 4) throw new Error('Please sign in the box first'); signatureData = c.toDataURL('image/jpeg', .85); s.remove(); m.querySelector('#signaturestate').textContent = 'Customer signature captured. You can now save the agreement.'; }, s);
   }, m);
-  onSubmit(m.querySelector('form'), async v => { if (!signatureData) throw new Error('Capture the customer signature before saving'); const a = await api('/api/agreements', 'POST', { ...v, signatureData }); closeModal(); await go('agreements'); docModal(a.no, Docs.agreement(me.shop, a), `${me.shop.name}-${a.no}`.replace(/[^\w-]+/g, '_')); });
+  onSubmit(m.querySelector('form'), async v => { if (!signatureData) throw new Error('Capture the customer signature before saving'); const a = await api('/api/agreements', 'POST', { ...v, signatureData }); closeModal(); await go('agreements'); await openAgreementDocument(a, signatureData); });
 }
 async function viewCustomers() {
   const customers = await api('/api/customers');
@@ -569,6 +657,7 @@ async function inventoryHistory(product) {
 
 /* ---------- boss: records ---------- */
 function askPassword(then, intro = 'Enter your boss password to open the records.') {
+  if (!navigator.onLine && offlineUnlocked) return then();
   const m = modal('Records are locked', `<p>${esc(intro)}</p><form>${field('Password', 'password', 'type="password" required autocomplete="current-password"')}<button type="submit" class="primary">Open records</button></form>`);
   onSubmit(m.querySelector('form'), async v => { await api('/api/unlock', 'POST', v); closeModal(); await then(); });
 }
@@ -727,7 +816,7 @@ function bindInstall() {
   });
 }
 addEventListener('beforeinstallprompt', e => { e.preventDefault(); installEvent = e; });
-addEventListener('online', () => { connectionStatus(); toast('You are back online.'); });
+addEventListener('online', async () => { connectionStatus(); await syncOfflineChanges(); toast('You are back online.'); });
 addEventListener('offline', connectionStatus);
 connectionStatus();
 if ('serviceWorker' in navigator) navigator.serviceWorker.register('/sw.js').catch(() => {});

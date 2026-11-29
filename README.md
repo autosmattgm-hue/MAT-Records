@@ -22,7 +22,9 @@ MAT Records is a Progressive Web App (PWA). After it has been opened once on a s
 * **iPhone/iPad (Safari):** tap **Share**, then **Add to Home Screen**.
 * **Computer (Chrome/Edge):** use the install icon in the address bar.
 
-The installed app keeps its screens, icons, and document tools available offline. Business data is intentionally **not** cached on the phone: signing in, viewing current records, taking sales, changing stock, and saving any change require a connection to the MAT Records server. This prevents conflicting or lost financial records when multiple staff use the same shop.
+The installed app downloads the app itself plus the signed-in user's permitted catalogue, documents, customer data, and operational data. It is password-gated on that device, and staff do not receive boss-only data. Sales and permitted changes made without internet are placed in a device-local sync queue and sent to the server when the connection returns. The **Sync** button downloads the latest permitted data and sends the queue immediately.
+
+For safe financial records, each offline receipt or invoice receives its final number only after synchronization. A device must connect and sign in once before offline use, and the boss should open any required report once while online before expecting that exact cached report offline. AI drafting and payment-provider actions always need an internet connection.
 
 ## 3. Put it online (needed for staff phones and "Download app")
 Phones need a secure **https** address for installing the app and for live camera scanning.

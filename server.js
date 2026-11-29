@@ -81,13 +81,13 @@ async function creditDraft(ctx, b) {
   const facts = `Business: ${ctx.shop.name}\nCustomer: ${customer}\nItem or service: ${item}\nCredit amount: ${ctx.shop.currency} ${(amount / 100).toFixed(2)}\nPayment due: ${due}\nExtra agreed details: ${notes || 'None'}`;
   const fallback = `CREDIT SALE AGREEMENT\n\n${facts}\n\nThe customer confirms receipt of the item or service and agrees to pay the full stated credit amount by the due date. Any payment arrangement, late charge, return, cancellation, and applicable consumer-protection requirement must be written in the extra agreed details above or added by the business before signing. Both parties should keep a copy of this agreement.\n\nThis template is general business information, not legal advice. The business must review it and obtain local legal advice where needed.`;
   if (!process.env.NVIDIA_API_KEY) return { text: fallback, ai: false, notice: 'AI is not configured. A safe review-required template was created.' };
-  const controller = new AbortController(), timer = setTimeout(() => controller.abort(), 15000);
+  const controller = new AbortController(), timer = setTimeout(() => controller.abort(), 20000);
   try {
-    const response = await fetch('https://integrate.api.nvidia.com/v1/chat/completions', { method: 'POST', signal: controller.signal, headers: { Authorization: `Bearer ${process.env.NVIDIA_API_KEY}`, Accept: 'application/json', 'Content-Type': 'application/json' }, body: JSON.stringify({ model: process.env.NVIDIA_MODEL || 'meta/llama-3.1-8b-instruct', temperature: 0.2, max_tokens: 900, messages: [{ role: 'system', content: 'Draft plain-language credit sale agreements. Do not claim to be a lawyer or give jurisdiction-specific legal advice. Include only facts given, require business review, and finish with a short non-legal-advice notice.' }, { role: 'user', content: facts }] }) });
+    const response = await fetch('https://integrate.api.nvidia.com/v1/chat/completions', { method: 'POST', signal: controller.signal, headers: { Authorization: `Bearer ${process.env.NVIDIA_API_KEY}`, Accept: 'application/json', 'Content-Type': 'application/json' }, body: JSON.stringify({ model: process.env.NVIDIA_MODEL || 'nvidia/nemotron-3.5-lightning-30b-a3b', temperature: 0.2, max_tokens: 900, messages: [{ role: 'system', content: 'Draft plain-language credit sale agreements. Do not claim to be a lawyer or give jurisdiction-specific legal advice. Include only facts given, require business review, and finish with a short non-legal-advice notice.' }, { role: 'user', content: facts }] }) });
     const json = await response.json().catch(() => ({}));
     if (!response.ok || !text(json?.choices?.[0]?.message?.content, 6000)) throw new Error('AI provider unavailable');
     return { text: text(json.choices[0].message.content, 6000), ai: true, notice: 'AI draft only. Review every term before signing.' };
-  } catch { return { text: fallback, ai: false, notice: 'AI was unavailable. A safe review-required template was created.' }; }
+  } catch { return { text: fallback, ai: false, notice: 'NVIDIA AI was unavailable. A safe review-required template was created.' }; }
   finally { clearTimeout(timer); }
 }
 
@@ -512,6 +512,7 @@ route('GET', '/api/inventory', 'lead', ({ ctx, query }) => {
 
 /* credit agreements: AI drafts are review-required and never legal advice */
 route('GET', '/api/agreements', 'lead', ({ ctx }) => mine(db.agreements, ctx).slice().reverse().map(a => ({ ...a, signatureUrl: a.signature ? `/photos/${a.signature}` : '' })));
+route('GET', '/api/agreements/ai-status', 'lead', () => ({ configured: Boolean(process.env.NVIDIA_API_KEY), provider: 'NVIDIA NIM', model: process.env.NVIDIA_MODEL || 'nvidia/nemotron-3.5-lightning-30b-a3b' }));
 route('POST', '/api/agreements/draft', 'lead', async ({ ctx, b }) => creditDraft(ctx, b));
 route('POST', '/api/agreements', 'lead', ({ ctx, b }) => {
   const customer = text(b.customer, 80), item = text(b.item, 120), due = text(b.due, 30), terms = text(b.terms, 6000);
