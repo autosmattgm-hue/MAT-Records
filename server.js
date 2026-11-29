@@ -26,17 +26,57 @@ fs.mkdirSync(PHOTOS, { recursive: true });
 fs.mkdirSync(path.join(DATA, 'backups'), { recursive: true });
 
 /* ---------- storage ---------- */
-let db = { shops: [], users: [], sessions: {}, products: [], txns: [], log: [], customers: [], inventory: [], agreements: [] };
+const emptyDb = () => ({ shops: [], users: [], sessions: {}, products: [], txns: [], log: [], customers: [], inventory: [], agreements: [] });
+const firebaseProject = process.env.FIREBASE_PROJECT_ID;
+const firebaseEmail = process.env.FIREBASE_CLIENT_EMAIL;
+const firebaseKey = (process.env.FIREBASE_PRIVATE_KEY || '').replace(/\\n/g, '\n');
+const firestoreEnabled = Boolean(firebaseProject && firebaseEmail && firebaseKey);
+const firestoreDocument = firestoreEnabled ? `https://firestore.googleapis.com/v1/projects/${encodeURIComponent(firebaseProject)}/databases/(default)/documents/mat_records/state` : '';
+let firebaseToken = { value: '', expires: 0 };
+let db = emptyDb();
 // A damaged data file must stop the server, never be silently replaced.
-if (fs.existsSync(DB_FILE)) db = JSON.parse(fs.readFileSync(DB_FILE, 'utf8'));
+if (!firestoreEnabled && fs.existsSync(DB_FILE)) db = JSON.parse(fs.readFileSync(DB_FILE, 'utf8'));
 // Forward-compatible migration for stores created before inventory and customer
 // records were introduced. Existing records are preserved exactly as they are.
-for (const key of ['shops', 'users', 'products', 'txns', 'log', 'customers', 'inventory', 'agreements']) {
-  if (!Array.isArray(db[key])) db[key] = [];
+function normalizeDb() {
+  for (const key of ['shops', 'users', 'products', 'txns', 'log', 'customers', 'inventory', 'agreements']) {
+    if (!Array.isArray(db[key])) db[key] = [];
+  }
+  if (!db.sessions || typeof db.sessions !== 'object' || Array.isArray(db.sessions)) db.sessions = {};
 }
-if (!db.sessions || typeof db.sessions !== 'object' || Array.isArray(db.sessions)) db.sessions = {};
+normalizeDb();
 
-function save() {
+const b64url = value => Buffer.from(value).toString('base64url');
+async function firestoreAccessToken() {
+  if (firebaseToken.value && firebaseToken.expires > Date.now() + 60e3) return firebaseToken.value;
+  const now = Math.floor(Date.now() / 1000);
+  const header = b64url(JSON.stringify({ alg: 'RS256', typ: 'JWT' }));
+  const claim = b64url(JSON.stringify({ iss: firebaseEmail, scope: 'https://www.googleapis.com/auth/datastore', aud: 'https://oauth2.googleapis.com/token', iat: now, exp: now + 3600 }));
+  const signer = crypto.createSign('RSA-SHA256'); signer.update(`${header}.${claim}`); signer.end();
+  const assertion = `${header}.${claim}.${signer.sign(firebaseKey).toString('base64url')}`;
+  const response = await fetch('https://oauth2.googleapis.com/token', { method: 'POST', headers: { 'Content-Type': 'application/x-www-form-urlencoded' }, body: new URLSearchParams({ grant_type: 'urn:ietf:params:oauth:grant-type:jwt-bearer', assertion }) });
+  const body = await response.json().catch(() => ({}));
+  if (!response.ok || !body.access_token) throw new Error('Firebase authentication failed');
+  firebaseToken = { value: body.access_token, expires: Date.now() + Number(body.expires_in || 3600) * 1000 };
+  return firebaseToken.value;
+}
+async function firestoreLoad() {
+  const token = await firestoreAccessToken();
+  const response = await fetch(firestoreDocument, { headers: { Authorization: `Bearer ${token}` } });
+  if (response.status === 404) return;
+  const body = await response.json().catch(() => ({}));
+  if (!response.ok || !body.fields?.state?.stringValue) throw new Error('Firebase database could not be read');
+  db = JSON.parse(body.fields.state.stringValue); normalizeDb();
+}
+async function firestoreSave() {
+  const token = await firestoreAccessToken();
+  const response = await fetch(firestoreDocument, { method: 'PATCH', headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' }, body: JSON.stringify({ fields: { state: { stringValue: JSON.stringify(db) } } }) });
+  if (!response.ok) throw new Error('Firebase database could not be saved');
+}
+const storageReady = firestoreEnabled ? firestoreLoad() : Promise.resolve();
+
+async function save() {
+  if (firestoreEnabled) return firestoreSave();
   // Serverless platforms only allow writes under /tmp. A direct write avoids
   // deployment-filesystem rename errors; this data remains temporary and is
   // not a substitute for a managed database.
@@ -277,7 +317,7 @@ function shopSettings(b) {
   };
 }
 
-route('POST', '/api/register', 'public', ({ b, res, req }) => {
+route('POST', '/api/register', 'public', async ({ b, res, req }) => {
   const email = text(b.email, 120).toLowerCase();
   need(/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email), 'Enter a valid business email');
   need(!db.shops.some(s => s.email === email), 'That email already has an account. Sign in instead.');
@@ -293,7 +333,7 @@ route('POST', '/api/register', 'public', ({ b, res, req }) => {
   startSession(res, req, user);
   // Registration must be all-or-nothing. Without this guard, a disk error
   // could leave an in-memory account behind and make a retry look duplicated.
-  try { save(); }
+  try { await save(); }
   catch {
     db.shops = db.shops.filter(s => s.id !== shop.id);
     db.users = db.users.filter(u => u.id !== user.id);
@@ -714,6 +754,7 @@ const handler = async (req, res) => {
     console.log(JSON.stringify({ at: new Date().toISOString(), level: 'info', requestId, method: req.method, path: req.url.split('?')[0], status: res.statusCode, durationMs: Date.now() - started }));
   });
   try {
+    await storageReady;
     const url = new URL(req.url, 'http://x');
     if (req.method === 'GET' && url.pathname === '/health') {
       return send(res, 200, { ok: true, service: 'mat-records', time: new Date().toISOString() });
@@ -726,6 +767,10 @@ const handler = async (req, res) => {
       return fs.createReadStream(file).pipe(res);
     }
     if (url.pathname.startsWith('/api/')) {
+      // A serverless instance has no durable local disk. Refuse account and
+      // business-data requests until Firestore is configured instead of
+      // creating an account that disappears before the next request.
+      need(!(SERVERLESS && !firestoreEnabled), 'Online storage is not configured yet. Add the Firebase service-account variables in Vercel, redeploy, then register again.', 503, 'persistence_setup');
       const parts = url.pathname.split('/'); const params = {};
       const r = routes.find(r => r.method === req.method && r.parts.length === parts.length &&
         r.parts.every((p, i) => p.startsWith(':') ? (params[p.slice(1)] = parts[i], true) : p === parts[i]));
@@ -749,7 +794,7 @@ const handler = async (req, res) => {
       const out = await r.fn({ ctx, b, res, req, params, query: url.searchParams });
       const persisted = out && out._persisted === true;
       if (persisted) delete out._persisted;
-      if (req.method !== 'GET' && !persisted) save();
+      if (req.method !== 'GET' && !persisted) await save();
       return send(res, 200, out);
     }
     let rel = url.pathname === '/' ? 'index.html' : url.pathname.slice(1);

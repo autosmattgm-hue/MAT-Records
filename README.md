@@ -10,6 +10,16 @@ No other packages are needed. Keep the black window open while using it.
 
 ### Local configuration and health check
 
+### Vercel and reliable online records
+
+Vercel functions do not have permanent disk storage. For an online MAT Records
+deployment, configure a Firebase service account in Vercel (not in browser
+code): `FIREBASE_PROJECT_ID`, `FIREBASE_CLIENT_EMAIL`, and
+`FIREBASE_PRIVATE_KEY`. The app persists the business database in Firestore
+only when all three are present. Without them, Vercel now returns a clear setup
+error rather than accepting a registration that would disappear on the next
+serverless request.
+
 Copy `.env.example` to your host's environment configuration if you need to
 change the port or keep records outside the project folder. The server exposes
 `GET /health`, which returns a minimal JSON readiness response and is suitable
