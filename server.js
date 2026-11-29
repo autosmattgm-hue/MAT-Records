@@ -14,10 +14,11 @@ if (fs.existsSync(envFile)) fs.readFileSync(envFile, 'utf8').split(/\r?\n/).forE
 });
 
 const PORT = process.env.PORT || 3000;
+const SERVERLESS = Boolean(process.env.VERCEL || process.env.VERCEL_REGION || process.env.AWS_LAMBDA_FUNCTION_NAME);
 // Vercel functions cannot write beside deployed source files. This temporary
 // path makes the web app load there, but production records still require
 // DATA_DIR on a persistent disk or a managed database.
-const DATA = process.env.DATA_DIR || (process.env.VERCEL ? path.join('/tmp', 'mat-records-data') : path.join(__dirname, 'data'));
+const DATA = process.env.DATA_DIR || (SERVERLESS ? path.join('/tmp', 'mat-records-data') : path.join(__dirname, 'data'));
 const PUB = path.join(__dirname, 'public');
 const DB_FILE = path.join(DATA, 'db.json');
 const PHOTOS = path.join(DATA, 'photos');
@@ -36,6 +37,13 @@ for (const key of ['shops', 'users', 'products', 'txns', 'log', 'customers', 'in
 if (!db.sessions || typeof db.sessions !== 'object' || Array.isArray(db.sessions)) db.sessions = {};
 
 function save() {
+  // Serverless platforms only allow writes under /tmp. A direct write avoids
+  // deployment-filesystem rename errors; this data remains temporary and is
+  // not a substitute for a managed database.
+  if (SERVERLESS) {
+    fs.writeFileSync(DB_FILE, JSON.stringify(db), { mode: 0o600 });
+    return;
+  }
   const day = new Date().toISOString().slice(0, 10);
   const backup = path.join(DATA, 'backups', `db-${day}.json`);
   if (fs.existsSync(DB_FILE) && !fs.existsSync(backup)) fs.copyFileSync(DB_FILE, backup);
