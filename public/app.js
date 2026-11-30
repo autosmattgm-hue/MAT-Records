@@ -31,7 +31,7 @@ function connectionStatus() {
   const offline = !navigator.onLine;
   box.hidden = !offline;
   box.className = offline ? 'offline' : '';
-  box.textContent = offline ? 'You are offline. The app remains available, but sign-in, sales, and saving changes need a connection to your MAT Records server.' : '';
+  box.textContent = offline ? 'You are offline. This signed-in device can record sales and permitted changes; they are safely queued until Sync can send them.' : '';
 }
 async function api(url, method = 'GET', body) {
   let res;
@@ -79,7 +79,8 @@ async function prepareOfflineData() {
   const urls = ['/api/dashboard', '/api/products', '/api/open', '/api/documents?type=sale', '/api/documents?type=invoice', '/api/credits'];
   if (lead()) urls.push('/api/customers', '/api/inventory', '/api/agreements');
   if (boss()) urls.push('/api/staff');
-  await Promise.allSettled(urls.map(url => api(url)));
+  const downloaded = await Promise.allSettled(urls.map(url => api(url)));
+  return downloaded.filter(x => x.status === 'fulfilled').length;
 }
 // Runs an action, shows any error, and blocks double taps.
 async function run(fn, button) {
@@ -236,10 +237,11 @@ async function boot() {
   tab = 'dashboard'; cart.clear(); search = ''; recRange = null; snoozed = '';
   await syncOfflineChanges();
   products = await api('/api/products');
-  await prepareOfflineData();
+  const downloaded = await prepareOfflineData();
   closeModal(); shell(); await go('dashboard');
   if (pendingScan) { const code = pendingScan; pendingScan = null; history.replaceState(null, '', '/'); found(code); }
   else { checkDayEnd(); checkCreditAlerts(); }
+  if (navigator.onLine && downloaded) toast('Offline data is ready on this device.');
 }
 function shell() {
   const tabs = [['dashboard', 'Home'], ['sell', 'New sale'], ['open', 'Invoices & pending'], ['receipts', 'Receipts'], ['products', 'Products'], ...(lead() ? [['customers', 'Customers']] : []),
@@ -251,7 +253,7 @@ function shell() {
     <nav>${tabs.map(([k, n]) => `<button data-tab="${k}">${n}</button>`).join('')}</nav></div></header><main></main><div id="cartbar"></div>`;
   on('[data-tab]', el => go(el.dataset.tab));
   on('#logout', async () => { await api('/api/logout', 'POST', {}); me = null; cart.clear(); showAuth('login'); });
-  on('#syncnow', async () => { await syncOfflineChanges(); await prepareOfflineData(); toast('This device has been synchronized.'); });
+  on('#syncnow', async () => { await syncOfflineChanges(); await prepareOfflineData(); toast('This device has been synchronized for offline work.'); });
   updateSyncStatus();
 }
 async function go(name) {
@@ -858,16 +860,18 @@ function viewAccount() {
 }
 
 /* ---------- install as an app ---------- */
-const installButton = () => matchMedia('(display-mode: standalone)').matches ? '' : '<p class="center"><button data-install>⬇ Download the app</button></p>';
+const standalone = () => matchMedia('(display-mode: standalone)').matches || matchMedia('(display-mode: fullscreen)').matches || window.navigator.standalone === true;
+const installButton = () => standalone() ? '<p class="center small muted">MAT Records is running as an installed app.</p>' : '<p class="center"><button data-install>⬇ Install MAT Records app</button></p>';
 function bindInstall() {
   on('[data-install]', async () => {
     if (installEvent) { installEvent.prompt(); await installEvent.userChoice; installEvent = null; return; }
-    modal('Install MAT Records', `<p><b>Android (Chrome):</b> open the ⋮ menu, then tap “Install app” or “Add to Home screen”.</p><p><b>iPhone / iPad (Safari):</b> tap Share, then “Add to Home Screen”.</p><p><b>Computer (Chrome or Edge):</b> click the install icon in the address bar.</p><p class="muted small">Installing needs the website to be on a secure https address.</p>`);
+    modal('Install MAT Records', `<p><b>Android:</b> choose <b>Install app</b> in Chrome's ⋮ menu. Do not choose “Add to Home screen” when “Install app” is available; that can create a normal browser shortcut with Chrome branding.</p><p><b>iPhone / iPad:</b> tap Share, then “Add to Home Screen”.</p><p><b>Computer:</b> click the install icon in the address bar.</p><p class="muted small">After installation, close the browser tab and open MAT Records from the phone's app drawer/home screen. The first sign-in and initial Sync must be online; then workers can record permitted work offline and synchronize later.</p>`);
   });
 }
 addEventListener('beforeinstallprompt', e => { e.preventDefault(); installEvent = e; });
+addEventListener('appinstalled', () => { installEvent = null; toast('MAT Records installed. Open it from your app drawer.'); });
 addEventListener('online', async () => { connectionStatus(); await syncOfflineChanges(); toast('You are back online.'); });
 addEventListener('offline', connectionStatus);
 connectionStatus();
-if ('serviceWorker' in navigator) navigator.serviceWorker.register('/sw.js').catch(() => {});
+if ('serviceWorker' in navigator) navigator.serviceWorker.register('/sw.js', { updateViaCache: 'none' }).catch(() => {});
 boot();

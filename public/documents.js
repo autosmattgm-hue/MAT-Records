@@ -187,6 +187,21 @@ const Docs = (() => {
       c.drawImage(signatureImage, (box.x + 10) * scale, (box.y + 8) * scale, (box.width - 20) * scale, (box.height - 16) * scale);
       c.restore();
     }
+    if (a.status === 'met') {
+      const c = canvas.getContext('2d'), scale = 2;
+      c.save();
+      // Draw at physical canvas pixels: render() leaves its context scaled.
+      c.setTransform(1, 0, 0, 1, 0, 0);
+      const x = canvas.width - 300 * scale, y = 118 * scale, w = 230 * scale, h = 68 * scale;
+      c.translate(x + w / 2, y + h / 2); c.rotate(-0.08);
+      c.strokeStyle = '#a10f0f'; c.fillStyle = 'rgba(255,255,255,.82)'; c.lineWidth = 3 * scale;
+      c.fillRect(-w / 2, -h / 2, w, h); c.strokeRect(-w / 2, -h / 2, w, h);
+      c.fillStyle = '#a10f0f'; c.textAlign = 'center'; c.textBaseline = 'middle';
+      c.font = `800 ${21 * scale}px system-ui, Arial, sans-serif`; c.fillText('AGREEMENT MET', 0, -10 * scale);
+      c.font = `700 ${10 * scale}px system-ui, Arial, sans-serif`;
+      c.fillText(`Marked ${new Date(a.metAt || Date.now()).toLocaleDateString('en-GB', { timeZone: shop.timezone })}`, 0, 15 * scale);
+      c.restore();
+    }
     return watermark(canvas, shop.name);
   }
 

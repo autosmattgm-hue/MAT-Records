@@ -37,7 +37,7 @@ for a container or hosting-platform health probe.
 ## 2. Install on mobile and use offline
 MAT Records is a Progressive Web App (PWA). After it has been opened once on a secure **https** address, the app shell can be installed and opened without a connection.
 
-* **Android (Chrome):** open the browser menu, then choose **Install app** or **Add to Home screen**.
+* **Android (Chrome):** open the browser menu and choose **Install app**. Do not choose **Add to Home screen** when Install app is available: that can make a normal Chrome shortcut instead of the standalone app.
 * **iPhone/iPad (Safari):** tap **Share**, then **Add to Home Screen**.
 * **Computer (Chrome/Edge):** use the install icon in the address bar.
 
@@ -116,7 +116,7 @@ For production, deploy the same repository to a Node host with a persistent volu
 * Records lock again 10 minutes after you enter the password.
 
 ## 7. Good to know
-* An internet connection (or the same running server) is needed. Sales are not saved offline.
+* A device must connect and sign in once before offline use. After the initial Sync, workers can record permitted sales and changes offline; they remain in the encrypted device-local queue until a connection returns. A new device cannot sign in for the first time while offline, and AI drafting, cloud sync, and notifications that need the server still need a connection.
 * Forgotten password: use **Forgot password?** with the PIN. 5 wrong tries cause a 15-minute wait.
   If the boss loses BOTH password and PIN, the app has no way back in. Keep the PIN somewhere safe.
 * Backups: the server keeps a daily copy in `data/backups` (same disk), including password hashes for all shops.
