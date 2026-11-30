@@ -25,6 +25,10 @@ database. Without the server identity, Vercel returns a setup screen rather
 than accepting a registration that would disappear on the next serverless
 request.
 
+Do not set `DATA_DIR` or `PORT` in Vercel: Vercel supplies its own port and
+does not provide a permanent disk. Those settings are for a self-hosted Node
+server only.
+
 Copy `.env.example` to your host's environment configuration if you need to
 change the port or keep records outside the project folder. The server exposes
 `GET /health`, which returns a minimal JSON readiness response and is suitable
@@ -38,6 +42,12 @@ MAT Records is a Progressive Web App (PWA). After it has been opened once on a s
 * **Computer (Chrome/Edge):** use the install icon in the address bar.
 
 The installed app downloads the app itself plus the signed-in user's permitted catalogue, documents, customer data, and operational data. It is password-gated on that device, and staff do not receive boss-only data. Sales and permitted changes made without internet are placed in a device-local sync queue and sent to the server when the connection returns. The **Sync** button downloads the latest permitted data and sends the queue immediately.
+
+When signing in on another device, use the same online address and enter the
+same shop's details: the boss uses business email + password; every manager or
+worker uses the `MAT-...` shop registration code + their own username + their
+own password. Products and permitted shop data are shared through Firestore;
+they are not copied manually between devices.
 
 For safe financial records, each offline receipt or invoice receives its final number only after synchronization. A device must connect and sign in once before offline use, and the boss should open any required report once while online before expecting that exact cached report offline. AI drafting and payment-provider actions always need an internet connection.
 

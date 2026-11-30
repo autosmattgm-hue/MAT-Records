@@ -18,7 +18,12 @@ const SERVERLESS = Boolean(process.env.VERCEL || process.env.VERCEL_REGION || pr
 // Vercel functions cannot write beside deployed source files. This temporary
 // path makes the web app load there, but production records still require
 // DATA_DIR on a persistent disk or a managed database.
-const DATA = process.env.DATA_DIR || (SERVERLESS ? path.join('/tmp', 'mat-records-data') : path.join(__dirname, 'data'));
+// A Vercel function has no persistent project disk. Ignore a copied local
+// DATA_DIR such as ./data there; only /tmp is writable and it is temporary.
+const localDataDir = process.env.DATA_DIR;
+const DATA = SERVERLESS
+  ? (localDataDir && path.resolve(localDataDir).startsWith(path.resolve('/tmp') + path.sep) ? localDataDir : path.join('/tmp', 'mat-records-data'))
+  : (localDataDir || path.join(__dirname, 'data'));
 const PUB = path.join(__dirname, 'public');
 const DB_FILE = path.join(DATA, 'db.json');
 const PHOTOS = path.join(DATA, 'photos');
@@ -796,11 +801,19 @@ const handler = async (req, res) => {
       return fs.createReadStream(file).pipe(res);
     }
     if (url.pathname.startsWith('/api/')) {
+      // A Vercel instance can stay warm after another phone or another
+      // instance changes Firestore. Reload before every business request so a
+      // newly-created worker, product, sale, or setting is visible everywhere
+      // instead of using that instance's old in-memory snapshot.
+      if (firestoreEnabled) await firestoreLoad();
       // A serverless instance has no durable local disk. Refuse account and
       // business-data requests until Firestore is configured instead of
       // creating an account that disappears before the next request.
       if (SERVERLESS && !firestoreEnabled) {
-        throw new Fail(`Online storage is not configured. In Vercel Production add a Firebase service account, then redeploy this project.`, 503, 'persistence_setup');
+        const required = missingFirebaseVariables.length ? missingFirebaseVariables : ['FIREBASE_SERVICE_ACCOUNT_JSON'];
+        const error = new Fail(`Online storage is not configured. In Vercel Production add a Firebase service account, then redeploy this project.`, 503, 'persistence_setup');
+        error.details = { missing: required };
+        throw error;
       }
       const parts = url.pathname.split('/'); const params = {};
       const r = routes.find(r => r.method === req.method && r.parts.length === parts.length &&
@@ -835,7 +848,7 @@ const handler = async (req, res) => {
     fs.createReadStream(file).pipe(res);
   } catch (e) {
     if (!(e instanceof Fail)) console.error(e);
-    if (!res.headersSent) send(res, e.status || 500, { error: e instanceof Fail ? e.message : 'Something went wrong on the server', code: e.code });
+    if (!res.headersSent) send(res, e.status || 500, { error: e instanceof Fail ? e.message : 'Something went wrong on the server', code: e.code, details: e.details });
   }
 };
 const server = http.createServer(handler);

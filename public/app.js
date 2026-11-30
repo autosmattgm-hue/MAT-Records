@@ -160,9 +160,10 @@ function bindPhoto(root) {
 function showAuth(mode) {
   const tz = Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC';
   const forms = {
-    login: `${field('Business email (boss) or shop code (staff)', 'shop', 'required autocapitalize="none"', store.get('mat-shop') || '')}
-      ${field('Username <span class="muted">(staff only. Boss: leave empty)</span>', 'username', 'autocapitalize="none" autocomplete="username"')}
+    login: `${field('Business email <span class="muted">(boss)</span> or shop code <span class="muted">(manager / worker)</span>', 'shop', 'required autocapitalize="none"', store.get('mat-shop') || '')}
+      ${field('Username <span class="muted">(manager / worker only; boss leaves this empty)</span>', 'username', 'autocapitalize="none" autocomplete="username"')}
       ${field('Password', 'password', 'type="password" required autocomplete="current-password"')}
+      <p class="small muted">Staff must enter the exact <b>MAT-… shop code</b> shown on their access card, their username, and their password. A boss uses the business email and leaves username blank.</p>
       <button class="primary" type="submit">Sign in</button> <button type="button" class="link" data-mode="recover">Forgot password?</button>`,
     register: `<p class="muted small">This creates the <b>boss</b> account. The boss then signs up managers and workers.</p>
       ${field('Business name', 'name', 'required')}${field('Business email', 'email', 'type="email" required')}
@@ -204,10 +205,12 @@ function showAuth(mode) {
   });
 }
 
-function showStorageSetup() {
+function showStorageSetup(details = {}) {
+  const missing = Array.isArray(details.missing) && details.missing.length ? details.missing.join(', ') : 'FIREBASE_SERVICE_ACCOUNT_JSON';
   $('#app').innerHTML = `<div class="auth"><div class="row between"><div class="brand"><img src="/icon-192.png" alt="">MAT Records</div>${themeSelect()}</div>
     <div class="card"><h1>Finish secure online storage</h1>
       <p>MAT Records is online, but it cannot create accounts until its private Firebase server identity is installed in Vercel. The Firebase web configuration and browser cache cannot replace this identity.</p>
+      <p class="small"><b>Vercel has not received a valid:</b> ${esc(missing)}</p>
       <ol class="small"><li>Firebase Console → <b>Project settings</b> → <b>Service accounts</b>.</li><li>Choose <b>Generate new private key</b> and keep the downloaded file private.</li><li>Vercel → Project → Settings → Environment Variables → add <b>FIREBASE_SERVICE_ACCOUNT_JSON</b> with the complete downloaded JSON on one line. Select <b>Production</b>.</li><li>Redeploy the latest Git commit, then use <b>Try again</b>.</li></ol>
       <p class="small muted">For offline use, sign in once after cloud storage is working. The installed app then keeps a protected device cache and sync queue. Browser-only storage is not safe for shared shop accounts, payments, or records.</p>
       <button class="primary" id="retry">Try again</button> <button id="backauth">Back to sign in</button></div>${installButton()}</div>`;
@@ -220,7 +223,7 @@ async function boot() {
   catch (e) {
     me = null;
     if (e.code === 'signin') return showAuth('login');
-    if (e.code === 'persistence_setup') return showStorageSetup();
+    if (e.code === 'persistence_setup') return showStorageSetup(e.details);
     $('#app').innerHTML = `<div class="center"><p>${esc(e.message)}</p><button class="primary" id="retry">Try again</button></div>`;
     $('#retry').onclick = boot; return;
   }
