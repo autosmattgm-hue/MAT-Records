@@ -5,7 +5,7 @@ const store = {
   get(k) { try { return localStorage.getItem(k); } catch { return null; } },
   set(k, v) { try { localStorage.setItem(k, v); } catch {} }
 };
-let me = null, products = [], tab = 'dashboard', cart = new Map(), search = '', installEvent = null, stopCamera = null, snoozed = '', recRange = null, offlineScope = '', offlineUnlocked = false;
+let me = null, products = [], tab = 'dashboard', cart = new Map(), search = '', installEvent = null, stopCamera = null, snoozed = '', recRange = null, offlineScope = '', offlineUnlocked = false, lastCreditAlert = 0;
 let pendingScan = new URLSearchParams(location.search).get('p');
 const money = c => esc(Docs.fmt(me.shop, c));
 const boss = () => me.user.role === 'boss';
@@ -76,7 +76,7 @@ async function syncOfflineChanges() {
 }
 async function prepareOfflineData() {
   if (!navigator.onLine || !me || !offlineScope) return;
-  const urls = ['/api/dashboard', '/api/products', '/api/open', '/api/documents?type=sale', '/api/documents?type=invoice'];
+  const urls = ['/api/dashboard', '/api/products', '/api/open', '/api/documents?type=sale', '/api/documents?type=invoice', '/api/credits'];
   if (lead()) urls.push('/api/customers', '/api/inventory', '/api/agreements');
   if (boss()) urls.push('/api/staff');
   await Promise.allSettled(urls.map(url => api(url)));
@@ -239,11 +239,11 @@ async function boot() {
   await prepareOfflineData();
   closeModal(); shell(); await go('dashboard');
   if (pendingScan) { const code = pendingScan; pendingScan = null; history.replaceState(null, '', '/'); found(code); }
-  else checkDayEnd();
+  else { checkDayEnd(); checkCreditAlerts(); }
 }
 function shell() {
   const tabs = [['dashboard', 'Home'], ['sell', 'New sale'], ['open', 'Invoices & pending'], ['receipts', 'Receipts'], ['products', 'Products'], ...(lead() ? [['customers', 'Customers']] : []),
-    ...(boss() ? [['records', 'Records 🔒'], ['staff', 'Staff'], ['settings', 'Settings']] : []), ...(lead() ? [['agreements', 'Credit agreements']] : []), ['account', 'My account']]
+    ...(boss() ? [['records', 'Records 🔒'], ['staff', 'Staff'], ['settings', 'Settings']] : []), ['credit', 'Credit'], ...(lead() ? [['agreements', 'Credit agreements']] : []), ['account', 'My account']]
     .filter(t => (t[0] !== 'products' || lead()) && (!me.shop.locked || boss() || ['dashboard', 'account'].includes(t[0])));
   $('#app').innerHTML = `<header><div class="inner"><div class="row between">
       <div class="brand"><img src="/icon-192.png" alt=""><div><div>MAT Records</div><div class="small muted">${esc(me.shop.name)} · ${esc(me.user.name)} <span class="badge">${esc(me.user.role)}</span></div></div></div>
@@ -260,7 +260,7 @@ async function go(name) {
   document.querySelectorAll('[data-tab]').forEach(b => b.classList.toggle('on', b.dataset.tab === name));
   $('main').innerHTML = '<p class="muted">Loading…</p>';
   $('#cartbar').innerHTML = '';
-  await ({ dashboard: viewDashboard, sell: viewSell, open: viewOpen, receipts: () => viewDocuments('sale'), products: viewProducts, customers: viewCustomers, records: viewRecords, staff: viewStaff, settings: viewSettings, agreements: viewAgreements, account: viewAccount })[name]();
+  await ({ dashboard: viewDashboard, sell: viewSell, open: viewOpen, receipts: () => viewDocuments('sale'), products: viewProducts, customers: viewCustomers, records: viewRecords, staff: viewStaff, settings: viewSettings, credit: viewCredit, agreements: viewAgreements, account: viewAccount })[name]();
 }
 
 /* ---------- role-aware operational dashboard ---------- */
@@ -609,10 +609,25 @@ function labels(list) {
 }
 
 /* ---------- customer book and stock audit ---------- */
+async function viewCredit() {
+  const credits = await api('/api/credits');
+  const today = me.today;
+  $('main').innerHTML = `<div class="row between"><div><h1>Credit</h1><p class="muted">Record products taken on credit and follow up before payment dates.</p></div><button class="primary" id="newcredit">Record credit</button></div><div style="margin-top:1rem">${credits.map(c => { const paid = c.status === 'paid', late = !paid && c.due <= today; return `<div class="card"><div class="row between"><div>${c.customerPhotoData ? `<img class="thumb" src="${esc(c.customerPhotoData)}" alt="${esc(c.customer)}">` : ''}<div><b>${esc(c.no)} · ${esc(c.customer)}</b><div class="small muted">${esc(c.phone)} · ${esc(c.item)} · due ${esc(c.due)}</div></div></div><b>${money(c.amount)}</b></div><div class="row"><span class="badge ${late ? 'low' : ''}">${paid ? 'paid' : late ? 'payment due' : 'open'}</span>${boss() && !paid ? `<button data-paid-credit="${c.id}">Mark paid</button>` : ''}</div></div>`; }).join('') || '<div class="card"><p class="muted">No credit collections recorded yet.</p></div>'}</div>`;
+  on('#newcredit', () => creditForm());
+  on('[data-paid-credit]', async el => { const c = credits.find(x => x.id === el.dataset.paidCredit); if (confirm(`Mark ${c.no} as paid?`)) { await api(`/api/credits/${c.id}/settle`, 'POST', {}); await go('credit'); } });
+}
+function creditForm() {
+  const m = modal('Record credit collection', `<p class="muted small">If no payment date is entered, the credit is due today.</p><form><div class="two">${field('Customer name', 'customer', 'required')}${field('Customer phone number', 'phone', 'type="tel" required')}${field('Product or item taken on credit', 'item', 'required')}${field('Credit amount', 'amount', 'type="number" min="0" step="0.01" required')}${field('Payment due date <span class="muted">(optional)</span>', 'due', 'type="date"')}</div>${photoField('Customer picture')}<button class="primary" type="submit">Save credit record</button></form>`);
+  const photo = bindPhoto(m);
+  onSubmit(m.querySelector('form'), async values => { await photo.busy; await api('/api/credits', 'POST', { ...values, customerPhotoData: photo.data }); closeModal(); await go('credit'); toast('Credit record saved. Due reminders are active while the app is open.'); });
+}
 async function viewAgreements() {
   const agreements = await api('/api/agreements');
-  $('main').innerHTML = `<div class="row between"><div><h1>Credit agreements</h1><p class="muted">AI drafts are review-required and are not legal advice.</p></div><button class="primary" id="newagreement">Create agreement</button></div><div style="margin-top:1rem">${agreements.map(a => `<div class="card"><div class="row between"><div><b>${esc(a.no)}</b><div class="small muted">${esc(a.customer)} · ${esc(a.item)} · due ${esc(a.due)}</div></div><b>${money(a.amount)}</b></div><div class="row"><button data-agreement="${a.id}">Open / print / download</button>${a.signatureData ? '<span class="badge">signature saved</span>' : a.signatureUrl ? `<a class="btn" href="${esc(a.signatureUrl)}" target="_blank" rel="noopener">Customer signature</a>` : ''}</div></div>`).join('') || '<div class="card"><p class="muted">No credit agreements yet.</p></div>'}</div>`;
+  const today = me.today;
+  $('main').innerHTML = `<div class="row between"><div><h1>Credit agreements</h1><p class="muted">AI drafts are review-required and are not legal advice.</p></div><button class="primary" id="newagreement">Create agreement</button></div><div style="margin-top:1rem">${agreements.map(a => { const met = a.status === 'met'; const late = !met && a.due <= today; return `<div class="card"><div class="row between"><div><b>${esc(a.no)}</b><div class="small muted">${esc(a.customer)} · ${esc(a.item)} · due ${esc(a.due)}</div></div><b>${money(a.amount)}</b></div><div class="row"><button data-agreement="${a.id}">Open / print / download</button><span class="badge ${late ? 'low' : ''}">${met ? 'agreement met' : late ? 'payment due' : 'open'}</span>${a.signatureData ? '<span class="badge">signature saved</span>' : ''}${boss() && !met ? `<button data-met-agreement="${a.id}">Mark met</button>` : ''}${boss() ? `<button class="danger" data-delete-agreement="${a.id}">Delete</button>` : ''}</div></div>`; }).join('') || '<div class="card"><p class="muted">No credit agreements yet.</p></div>'}</div>`;
   on('[data-agreement]', async el => { const a = agreements.find(x => x.id === el.dataset.agreement); await openAgreementDocument(a); });
+  on('[data-met-agreement]', async el => { const a = agreements.find(x => x.id === el.dataset.metAgreement); if (confirm(`Mark ${a.no} as fully met?`)) { await api(`/api/agreements/${a.id}/settle`, 'POST', {}); await go('agreements'); } });
+  on('[data-delete-agreement]', async el => { const a = agreements.find(x => x.id === el.dataset.deleteAgreement); if (confirm(`Delete ${a.no}? This cannot be undone.`)) { await api(`/api/agreements/${a.id}`, 'DELETE', {}); await go('agreements'); } });
   on('#newagreement', () => agreementForm());
 }
 function documentImage(source) {
@@ -637,11 +652,11 @@ function agreementForm() {
   on('#draftagreement', async () => { const v = Object.fromEntries(new FormData(m.querySelector('form'))); const draft = await api('/api/agreements/draft', 'POST', v); m.querySelector('[name=terms]').value = draft.text; toast(draft.notice, !draft.ai); }, m);
   on('#signcustomer', () => {
     const s = document.createElement('div'); s.className = 'back'; s.innerHTML = `<div class="box" role="dialog" aria-modal="true" aria-label="Customer signature"><div class="row between"><h2>Customer signature</h2><button type="button" id="closesignature">Close</button></div><p class="muted small">Ask the customer to sign in the box using a finger or mouse.</p><canvas id="signaturepad" width="700" height="300" style="width:100%;height:180px;background:#fff;border:1px solid #999;border-radius:8px;touch-action:none"></canvas><div class="row"><button type="button" id="clearsignature">Clear</button><button type="button" class="primary" id="usesignature">Use signature</button></div></div>`; $('#modal').appendChild(s);
-    const c = s.querySelector('#signaturepad'), x = c.getContext('2d'); x.lineWidth = 5; x.lineCap = 'round'; let down = false, marks = 0;
+    const c = s.querySelector('#signaturepad'), x = c.getContext('2d'); x.fillStyle = '#fff'; x.fillRect(0, 0, c.width, c.height); x.strokeStyle = '#111'; x.lineWidth = 5; x.lineCap = 'round'; let down = false, marks = 0;
     const point = e => { const r = c.getBoundingClientRect(), p = e.touches ? e.touches[0] : e; return [(p.clientX - r.left) * c.width / r.width, (p.clientY - r.top) * c.height / r.height]; };
     c.onpointerdown = e => { down = true; c.setPointerCapture(e.pointerId); const p = point(e); x.beginPath(); x.moveTo(...p); marks++; };
     c.onpointermove = e => { if (!down) return; x.lineTo(...point(e)); x.stroke(); marks++; }; c.onpointerup = () => down = false;
-    on('#closesignature', () => s.remove(), s); on('#clearsignature', () => { x.clearRect(0, 0, c.width, c.height); marks = 0; }, s);
+    on('#closesignature', () => s.remove(), s); on('#clearsignature', () => { x.fillStyle = '#fff'; x.fillRect(0, 0, c.width, c.height); marks = 0; }, s);
     on('#usesignature', () => { if (marks < 4) throw new Error('Please sign in the box first'); signatureData = c.toDataURL('image/jpeg', .85); s.remove(); m.querySelector('#signaturestate').textContent = 'Customer signature captured. You can now save the agreement.'; }, s);
   }, m);
   onSubmit(m.querySelector('form'), async v => { if (!signatureData) throw new Error('Capture the customer signature before saving'); const a = await api('/api/agreements', 'POST', { ...v, signatureData }); closeModal(); await go('agreements'); await openAgreementDocument(a, signatureData); });
@@ -658,8 +673,9 @@ async function viewCustomers() {
   });
 }
 function customerForm(customer) {
-  const m = modal(customer ? 'Edit customer' : 'Add customer', `<form>${field('Customer name', 'name', 'required', customer?.name)}<div class="two">${field('Phone', 'phone', '', customer?.phone)}${field('Email', 'email', 'type="email"', customer?.email)}</div>${field('Address', 'address', '', customer?.address)}<label>Notes <span class="muted">(optional)</span><textarea name="notes" maxlength="400" rows="3">${esc(customer?.notes || '')}</textarea></label><button class="primary" type="submit">Save customer</button></form>`);
-  onSubmit(m.querySelector('form'), async values => { await api(customer ? `/api/customers/${customer.id}` : '/api/customers', customer ? 'PUT' : 'POST', values); closeModal(); await go('customers'); toast('Customer saved'); });
+  const m = modal(customer ? 'Edit customer' : 'Add customer', `<form>${field('Customer name', 'name', 'required', customer?.name)}<div class="two">${field('Phone', 'phone', '', customer?.phone)}${field('Email', 'email', 'type="email"', customer?.email)}</div>${field('Address', 'address', '', customer?.address)}${photoField('Customer picture')}<label>Notes <span class="muted">(optional)</span><textarea name="notes" maxlength="400" rows="3">${esc(customer?.notes || '')}</textarea></label><button class="primary" type="submit">Save customer</button></form>`);
+  const photo = bindPhoto(m); if (customer?.photoData) { const preview = m.querySelector('[data-preview]'); preview.src = customer.photoData; preview.hidden = false; }
+  onSubmit(m.querySelector('form'), async values => { await photo.busy; await api(customer ? `/api/customers/${customer.id}` : '/api/customers', customer ? 'PUT' : 'POST', { ...values, photoData: photo.data }); closeModal(); await go('customers'); toast('Customer saved'); });
 }
 async function inventoryHistory(product) {
   const items = await api(`/api/inventory?productId=${encodeURIComponent(product.id)}`);
@@ -684,12 +700,32 @@ async function checkDayEnd() {
   if (window.Notification?.permission === 'granted') { try { new Notification('MAT Records: closing report ready', { body: label }); } catch {} }
   askPassword(async () => { recRange = { from: days[0], to: days[days.length - 1], review: days }; await go('records'); }, `The shop has closed. Your report for ${label} is ready. Enter your password to see it.`);
 }
+function creditAlarm() {
+  try {
+    const Ctx = window.AudioContext || window.webkitAudioContext; if (!Ctx) return;
+    const audio = new Ctx(), osc = audio.createOscillator(), gain = audio.createGain();
+    osc.frequency.value = 880; gain.gain.setValueAtTime(.08, audio.currentTime); gain.gain.exponentialRampToValueAtTime(.001, audio.currentTime + .65);
+    osc.connect(gain).connect(audio.destination); osc.start(); osc.stop(audio.currentTime + .65);
+  } catch {}
+}
+async function checkCreditAlerts() {
+  if (!me || !lead() || modalOpen() || document.hidden || !navigator.onLine) return;
+  try {
+    const alerts = await api('/api/credit-alerts');
+    if (!alerts.overdue.length || Date.now() - lastCreditAlert < alerts.intervalMinutes * 60e3) return;
+    lastCreditAlert = Date.now(); creditAlarm();
+    const names = alerts.overdue.slice(0, 3).map(x => x.customer).join(', ');
+    const label = `${alerts.overdue.length} credit payment${alerts.overdue.length === 1 ? '' : 's'} due: ${names}`;
+    toast(label, true);
+    if (window.Notification?.permission === 'granted') { try { new Notification('MAT Records: credit payment due', { body: label }); } catch {} }
+  } catch {}
+}
 setInterval(async () => {
   if (!me || !boss() || modalOpen() || document.hidden) return;
-  try { me = await api('/api/me'); await checkDayEnd(); } catch {}
+  try { me = await api('/api/me'); await checkDayEnd(); await checkCreditAlerts(); } catch {}
 }, 30000);
 document.addEventListener('visibilitychange', () => {
-  if (!document.hidden && me && boss() && !modalOpen()) run(async () => { me = await api('/api/me'); await checkDayEnd(); });
+  if (!document.hidden && me && !modalOpen()) run(async () => { me = await api('/api/me'); await checkDayEnd(); await checkCreditAlerts(); });
 });
 
 async function viewRecords() {
@@ -796,7 +832,7 @@ async function viewSettings() {
   const s = me.shop;
   const check = (name, label) => `<label><input type="checkbox" name="${name}" ${s[name] ? 'checked' : ''}>${label}</label>`;
   $('main').innerHTML = `<h1>Shop settings</h1><form class="card" style="margin-top:1rem"><div class="two">${field('Business name', 'name', 'required', s.name)}${field('Phone', 'phone', '', s.phone)}</div>${field('Address', 'address', '', s.address)}
-    <div class="two">${field('Closing time', 'closingTime', 'type="time" required', s.closingTime)}${field('Time zone', 'timezone', 'required', s.timezone)}${field('Currency', 'currency', 'required maxlength="6"', s.currency)}${field('Tax %', 'taxRate', 'type="number" min="0" max="100" step="0.01"', s.taxRate)}</div>
+    <div class="two">${field('Closing time', 'closingTime', 'type="time" required', s.closingTime)}${field('Time zone', 'timezone', 'required', s.timezone)}${field('Currency', 'currency', 'required maxlength="6"', s.currency)}${field('Tax %', 'taxRate', 'type="number" min="0" max="100" step="0.01"', s.taxRate)}${field('Credit reminder interval (minutes)', 'creditReminderMinutes', 'type="number" min="1" max="1440" step="1" required', s.creditReminderMinutes || 120)}</div>
     ${field('Message at the bottom of receipts', 'footer', '', s.footer)}<h3 style="margin:.5rem 0">What managers may do</h3>
     ${check('managerCanAdd', 'Add new products and set their first price')}${check('managerCanPrice', 'Change prices of existing products')}${check('managerCanDiscount', 'Give discounts')}
     <button type="submit" class="primary">Save settings</button></form>

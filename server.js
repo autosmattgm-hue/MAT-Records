@@ -31,7 +31,7 @@ fs.mkdirSync(PHOTOS, { recursive: true });
 fs.mkdirSync(path.join(DATA, 'backups'), { recursive: true });
 
 /* ---------- storage ---------- */
-const emptyDb = () => ({ shops: [], users: [], sessions: {}, products: [], txns: [], log: [], customers: [], inventory: [], agreements: [] });
+const emptyDb = () => ({ shops: [], users: [], sessions: {}, products: [], txns: [], log: [], customers: [], inventory: [], agreements: [], credits: [] });
 // Vercel environment variables are strings.  Accept either the three
 // individual service-account fields, or one complete service-account JSON
 // value. The latter is easier to paste safely in the Vercel dashboard and
@@ -73,7 +73,7 @@ if (!firestoreEnabled && fs.existsSync(DB_FILE)) db = JSON.parse(fs.readFileSync
 // Forward-compatible migration for stores created before inventory and customer
 // records were introduced. Existing records are preserved exactly as they are.
 function normalizeDb() {
-  for (const key of ['shops', 'users', 'products', 'txns', 'log', 'customers', 'inventory', 'agreements']) {
+  for (const key of ['shops', 'users', 'products', 'txns', 'log', 'customers', 'inventory', 'agreements', 'credits']) {
     if (!Array.isArray(db[key])) db[key] = [];
   }
   if (!db.sessions || typeof db.sessions !== 'object' || Array.isArray(db.sessions)) db.sessions = {};
@@ -356,9 +356,12 @@ function shopSettings(b) {
   need(b.timezone, 'Unknown time zone');
   const taxRate = Number(b.taxRate || 0);
   need(taxRate >= 0 && taxRate <= 100, 'Tax must be between 0 and 100');
+  const creditReminderMinutes = Number(b.creditReminderMinutes || 120);
+  need(Number.isInteger(creditReminderMinutes) && creditReminderMinutes >= 1 && creditReminderMinutes <= 1440, 'Credit reminder interval must be between 1 and 1440 minutes');
   need(text(b.name), 'Business name is required');
   return {
     name: text(b.name, 80), closingTime: b.closingTime, timezone: b.timezone, taxRate,
+    creditReminderMinutes,
     currency: text(b.currency, 6) || '$', address: text(b.address, 160), phone: text(b.phone, 40),
     footer: text(b.footer, 160)
   };
@@ -564,6 +567,12 @@ function customerFields(b) {
   need(name, 'Customer name is required');
   return { name, phone: text(b.phone, 40), email: text(b.email, 120).toLowerCase(), address: text(b.address, 180), notes: text(b.notes, 400) };
 }
+function inlineCustomerPhoto(value) {
+  const photo = String(value || '');
+  if (!photo) return '';
+  need(photo.length <= 250000 && /^data:image\/jpeg;base64,[A-Za-z0-9+/=]+$/.test(photo), 'Customer picture is not valid');
+  return photo;
+}
 function customerForTransaction(ctx, b) {
   const customerId = text(b.customerId, 40);
   if (customerId) {
@@ -592,7 +601,7 @@ route('POST', '/api/customers', 'lead', ({ ctx, b }) => {
   const fields = customerFields(b);
   const duplicate = mine(db.customers, ctx).find(c => !c.archived && ((fields.email && c.email === fields.email) || (fields.phone && c.phone === fields.phone)));
   need(!duplicate, 'A customer already uses that email or phone');
-  const customer = { id: id(), shopId: ctx.shop.id, ...fields, archived: false, createdAt: Date.now(), createdBy: ctx.user.name };
+  const customer = { id: id(), shopId: ctx.shop.id, ...fields, photoData: inlineCustomerPhoto(b.photoData), archived: false, createdAt: Date.now(), createdBy: ctx.user.name };
   db.customers.push(customer); log(ctx, `Added customer "${customer.name}"`); return customer;
 });
 route('PUT', '/api/customers/:id', 'lead', ({ ctx, b, params }) => {
@@ -601,7 +610,10 @@ route('PUT', '/api/customers/:id', 'lead', ({ ctx, b, params }) => {
   const fields = customerFields(b);
   const duplicate = mine(db.customers, ctx).find(c => c !== customer && !c.archived && ((fields.email && c.email === fields.email) || (fields.phone && c.phone === fields.phone)));
   need(!duplicate, 'A customer already uses that email or phone');
-  Object.assign(customer, fields, { updatedAt: Date.now(), updatedBy: ctx.user.name }); log(ctx, `Updated customer "${customer.name}"`); return customer;
+  Object.assign(customer, fields, { updatedAt: Date.now(), updatedBy: ctx.user.name });
+  if (b.removePhoto) customer.photoData = '';
+  else if (b.photoData) customer.photoData = inlineCustomerPhoto(b.photoData);
+  log(ctx, `Updated customer "${customer.name}"`); return customer;
 });
 route('DELETE', '/api/customers/:id', 'boss', ({ ctx, params }) => {
   const customer = mine(db.customers, ctx).find(c => c.id === params.id && !c.archived);
@@ -632,6 +644,39 @@ route('POST', '/api/agreements', 'lead', ({ ctx, b }) => {
   const agreement = { id: id(), shopId: ctx.shop.id, no: `AGR-${String((ctx.shop.counters.agreement = (ctx.shop.counters.agreement || 0) + 1)).padStart(5, '0')}`, customer, item, amount, due, terms, signature, signatureData, at: Date.now(), by: ctx.user.name, companySigner: ctx.shop.name };
   db.agreements.push(agreement); log(ctx, `Saved signed credit agreement ${agreement.no} for ${customer}`);
   return { ...agreement, signatureUrl: `/photos/${signature}` };
+});
+route('POST', '/api/agreements/:id/settle', 'boss', ({ ctx, params }) => {
+  const agreement = mine(db.agreements, ctx).find(a => a.id === params.id);
+  need(agreement, 'Agreement not found', 404);
+  need(agreement.status !== 'met', 'This agreement is already marked as met');
+  agreement.status = 'met'; agreement.metAt = Date.now(); agreement.metBy = ctx.user.name;
+  log(ctx, `Marked agreement ${agreement.no} as met`); return agreement;
+});
+route('DELETE', '/api/agreements/:id', 'boss', ({ ctx, params }) => {
+  const index = db.agreements.findIndex(a => a.shopId === ctx.shop.id && a.id === params.id);
+  need(index >= 0, 'Agreement not found', 404);
+  const [agreement] = db.agreements.splice(index, 1); log(ctx, `Deleted agreement ${agreement.no}`); return {};
+});
+
+/* credit collection and due-date reminders */
+route('GET', '/api/credits', 'any', ({ ctx }) => mine(db.credits, ctx).filter(c => ctx.user.role !== 'worker' || c.byId === ctx.user.id).slice().reverse());
+route('POST', '/api/credits', 'any', ({ ctx, b }) => {
+  const customer = text(b.customer, 80), phone = text(b.phone, 40), item = text(b.item, 120), amount = money(b.amount, 'Credit amount');
+  need(customer && phone && item, 'Customer name, phone number, and item are required');
+  const due = text(b.due, 30) || businessDay(ctx.shop);
+  need(/^\d{4}-\d{2}-\d{2}$/.test(due), 'Payment due date is not valid');
+  const credit = { id: id(), shopId: ctx.shop.id, no: `CRD-${String((ctx.shop.counters.credit = (ctx.shop.counters.credit || 0) + 1)).padStart(5, '0')}`, customer, phone, item, amount, due, customerPhotoData: inlineCustomerPhoto(b.customerPhotoData), status: 'open', at: Date.now(), by: ctx.user.name, byId: ctx.user.id };
+  db.credits.push(credit); log(ctx, `Recorded credit ${credit.no} for ${customer}; due ${due}`); return credit;
+});
+route('POST', '/api/credits/:id/settle', 'boss', ({ ctx, params }) => {
+  const credit = mine(db.credits, ctx).find(c => c.id === params.id); need(credit, 'Credit record not found', 404);
+  credit.status = 'paid'; credit.paidAt = Date.now(); credit.paidBy = ctx.user.name; log(ctx, `Marked credit ${credit.no} as paid`); return credit;
+});
+route('GET', '/api/credit-alerts', 'lead', ({ ctx }) => {
+  const today = businessDay(ctx.shop);
+  const credits = mine(db.credits, ctx).filter(c => c.status === 'open' && c.due <= today && (ctx.user.role !== 'worker' || c.byId === ctx.user.id));
+  const agreements = mine(db.agreements, ctx).filter(a => a.status !== 'met' && a.due <= today);
+  return { today, intervalMinutes: ctx.shop.creditReminderMinutes || 120, overdue: [...credits.map(c => ({ kind: 'credit', ...c })), ...agreements.map(a => ({ kind: 'agreement', ...a }))] };
 });
 
 /* selling */
