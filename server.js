@@ -31,6 +31,11 @@ const firebaseProject = process.env.FIREBASE_PROJECT_ID;
 const firebaseEmail = process.env.FIREBASE_CLIENT_EMAIL;
 const firebaseKey = (process.env.FIREBASE_PRIVATE_KEY || '').replace(/\\n/g, '\n');
 const firestoreEnabled = Boolean(firebaseProject && firebaseEmail && firebaseKey);
+const missingFirebaseVariables = [
+  !firebaseProject && 'FIREBASE_PROJECT_ID',
+  !firebaseEmail && 'FIREBASE_CLIENT_EMAIL',
+  !firebaseKey && 'FIREBASE_PRIVATE_KEY'
+].filter(Boolean);
 const firestoreDocument = firestoreEnabled ? `https://firestore.googleapis.com/v1/projects/${encodeURIComponent(firebaseProject)}/databases/(default)/documents/mat_records/state` : '';
 let firebaseToken = { value: '', expires: 0 };
 let db = emptyDb();
@@ -770,7 +775,7 @@ const handler = async (req, res) => {
       // A serverless instance has no durable local disk. Refuse account and
       // business-data requests until Firestore is configured instead of
       // creating an account that disappears before the next request.
-      need(!(SERVERLESS && !firestoreEnabled), 'Online storage is not configured yet. Add the Firebase service-account variables in Vercel, redeploy, then register again.', 503, 'persistence_setup');
+      need(!(SERVERLESS && !firestoreEnabled), `Online storage is not configured. In Vercel Production add: ${missingFirebaseVariables.join(', ')}. Then redeploy this project.`, 503, 'persistence_setup');
       const parts = url.pathname.split('/'); const params = {};
       const r = routes.find(r => r.method === req.method && r.parts.length === parts.length &&
         r.parts.every((p, i) => p.startsWith(':') ? (params[p.slice(1)] = parts[i], true) : p === parts[i]));
