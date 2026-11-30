@@ -27,14 +27,38 @@ fs.mkdirSync(path.join(DATA, 'backups'), { recursive: true });
 
 /* ---------- storage ---------- */
 const emptyDb = () => ({ shops: [], users: [], sessions: {}, products: [], txns: [], log: [], customers: [], inventory: [], agreements: [] });
-const firebaseProject = process.env.FIREBASE_PROJECT_ID;
-const firebaseEmail = process.env.FIREBASE_CLIENT_EMAIL;
-const firebaseKey = (process.env.FIREBASE_PRIVATE_KEY || '').replace(/\\n/g, '\n');
+// Vercel environment variables are strings.  Accept either the three
+// individual service-account fields, or one complete service-account JSON
+// value. The latter is easier to paste safely in the Vercel dashboard and
+// prevents a multi-line private key from being cut off.
+function serviceAccountFromEnvironment() {
+  const raw = (process.env.FIREBASE_SERVICE_ACCOUNT_JSON || '').trim();
+  if (!raw) return {};
+  try {
+    const decoded = raw.startsWith('{') ? raw : Buffer.from(raw, 'base64').toString('utf8');
+    const account = JSON.parse(decoded);
+    return { projectId: account.project_id, email: account.client_email, privateKey: account.private_key };
+  } catch {
+    return { invalid: true };
+  }
+}
+function privateKey(value) {
+  let key = String(value || '').trim().replace(/^['"]|['"]$/g, '').replace(/\\n/g, '\n');
+  if (!key && process.env.FIREBASE_PRIVATE_KEY_BASE64) {
+    try { key = Buffer.from(process.env.FIREBASE_PRIVATE_KEY_BASE64, 'base64').toString('utf8'); } catch {}
+  }
+  return key.includes('BEGIN PRIVATE KEY') ? key : '';
+}
+const serviceAccount = serviceAccountFromEnvironment();
+const firebaseProject = serviceAccount.projectId || process.env.FIREBASE_PROJECT_ID;
+const firebaseEmail = serviceAccount.email || process.env.FIREBASE_CLIENT_EMAIL;
+const firebaseKey = privateKey(serviceAccount.privateKey || process.env.FIREBASE_PRIVATE_KEY);
 const firestoreEnabled = Boolean(firebaseProject && firebaseEmail && firebaseKey);
 const missingFirebaseVariables = [
   !firebaseProject && 'FIREBASE_PROJECT_ID',
   !firebaseEmail && 'FIREBASE_CLIENT_EMAIL',
-  !firebaseKey && 'FIREBASE_PRIVATE_KEY'
+  !firebaseKey && 'FIREBASE_PRIVATE_KEY',
+  serviceAccount.invalid && 'valid FIREBASE_SERVICE_ACCOUNT_JSON'
 ].filter(Boolean);
 const firestoreDocument = firestoreEnabled ? `https://firestore.googleapis.com/v1/projects/${encodeURIComponent(firebaseProject)}/databases/(default)/documents/mat_records/state` : '';
 let firebaseToken = { value: '', expires: 0 };
@@ -759,11 +783,11 @@ const handler = async (req, res) => {
     console.log(JSON.stringify({ at: new Date().toISOString(), level: 'info', requestId, method: req.method, path: req.url.split('?')[0], status: res.statusCode, durationMs: Date.now() - started }));
   });
   try {
-    await storageReady;
     const url = new URL(req.url, 'http://x');
     if (req.method === 'GET' && url.pathname === '/health') {
-      return send(res, 200, { ok: true, service: 'mat-records', time: new Date().toISOString() });
+      return send(res, 200, { ok: true, service: 'mat-records', time: new Date().toISOString(), persistence: firestoreEnabled ? 'firestore' : (SERVERLESS ? 'not-configured' : 'local-disk') });
     }
+    await storageReady;
     if (url.pathname.startsWith('/photos/')) {
       const ctx = authenticate(req); const name = path.basename(url.pathname);
       const file = path.join(PHOTOS, name);
@@ -775,7 +799,9 @@ const handler = async (req, res) => {
       // A serverless instance has no durable local disk. Refuse account and
       // business-data requests until Firestore is configured instead of
       // creating an account that disappears before the next request.
-      need(!(SERVERLESS && !firestoreEnabled), `Online storage is not configured. In Vercel Production add: ${missingFirebaseVariables.join(', ')}. Then redeploy this project.`, 503, 'persistence_setup');
+      if (SERVERLESS && !firestoreEnabled) {
+        throw new Fail(`Online storage is not configured. In Vercel Production add a Firebase service account, then redeploy this project.`, 503, 'persistence_setup');
+      }
       const parts = url.pathname.split('/'); const params = {};
       const r = routes.find(r => r.method === req.method && r.parts.length === parts.length &&
         r.parts.every((p, i) => p.startsWith(':') ? (params[p.slice(1)] = parts[i], true) : p === parts[i]));

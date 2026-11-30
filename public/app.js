@@ -52,7 +52,7 @@ async function api(url, method = 'GET', body) {
   const data = await res.json().catch(() => ({ error: 'The server sent an unreadable reply' }));
   if (!res.ok) {
     if (data.code === 'signin' && me) { me = null; cart.clear(); closeModal(); showAuth('login'); }
-    throw Object.assign(new Error(data.error || 'Request failed'), { code: data.code });
+    throw Object.assign(new Error(data.error || 'Request failed'), { code: data.code, details: data.details });
   }
   if (method === 'GET') {
     if (url === '/api/me' && data?.shop?.id && data?.user?.id) {
@@ -204,12 +204,23 @@ function showAuth(mode) {
   });
 }
 
+function showStorageSetup() {
+  $('#app').innerHTML = `<div class="auth"><div class="row between"><div class="brand"><img src="/icon-192.png" alt="">MAT Records</div>${themeSelect()}</div>
+    <div class="card"><h1>Finish secure online storage</h1>
+      <p>MAT Records is online, but it cannot create accounts until its private Firebase server identity is installed in Vercel. The Firebase web configuration and browser cache cannot replace this identity.</p>
+      <ol class="small"><li>Firebase Console → <b>Project settings</b> → <b>Service accounts</b>.</li><li>Choose <b>Generate new private key</b> and keep the downloaded file private.</li><li>Vercel → Project → Settings → Environment Variables → add <b>FIREBASE_SERVICE_ACCOUNT_JSON</b> with the complete downloaded JSON on one line. Select <b>Production</b>.</li><li>Redeploy the latest Git commit, then use <b>Try again</b>.</li></ol>
+      <p class="small muted">For offline use, sign in once after cloud storage is working. The installed app then keeps a protected device cache and sync queue. Browser-only storage is not safe for shared shop accounts, payments, or records.</p>
+      <button class="primary" id="retry">Try again</button> <button id="backauth">Back to sign in</button></div>${installButton()}</div>`;
+  $('#retry').onclick = boot; $('#backauth').onclick = () => showAuth('login'); bindInstall();
+}
+
 /* ---------- app shell ---------- */
 async function boot() {
   try { me = await api('/api/me'); }
   catch (e) {
     me = null;
     if (e.code === 'signin') return showAuth('login');
+    if (e.code === 'persistence_setup') return showStorageSetup();
     $('#app').innerHTML = `<div class="center"><p>${esc(e.message)}</p><button class="primary" id="retry">Try again</button></div>`;
     $('#retry').onclick = boot; return;
   }

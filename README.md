@@ -14,11 +14,16 @@ No other packages are needed. Keep the black window open while using it.
 
 Vercel functions do not have permanent disk storage. For an online MAT Records
 deployment, configure a Firebase service account in Vercel (not in browser
-code): `FIREBASE_PROJECT_ID`, `FIREBASE_CLIENT_EMAIL`, and
-`FIREBASE_PRIVATE_KEY`. The app persists the business database in Firestore
-only when all three are present. Without them, Vercel now returns a clear setup
-error rather than accepting a registration that would disappear on the next
-serverless request.
+code). The simplest and least error-prone option is one encrypted Vercel
+Production variable: `FIREBASE_SERVICE_ACCOUNT_JSON`, containing the complete
+JSON file downloaded from Firebase Console → Project settings → Service
+accounts → Generate new private key. The app also supports the three separate
+fields `FIREBASE_PROJECT_ID`, `FIREBASE_CLIENT_EMAIL`, and
+`FIREBASE_PRIVATE_KEY` (including escaped `\n`). The Firebase web config/API
+key is public client configuration; it cannot securely save the shared shop
+database. Without the server identity, Vercel returns a setup screen rather
+than accepting a registration that would disappear on the next serverless
+request.
 
 Copy `.env.example` to your host's environment configuration if you need to
 change the port or keep records outside the project folder. The server exposes
