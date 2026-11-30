@@ -29,19 +29,20 @@ const Docs = (() => {
         ops.push(c => { c.strokeStyle = '#778'; c.lineWidth = 1; c.strokeRect(pad, y, width - pad * 2, height); });
         y += height + 8; continue;
       }
-      const f = font(r), h = Math.round((r.size || 20) * 1.4);
+      if (r.gapBefore) y += r.gapBefore;
+      const f = font(r), h = Math.round((r.size || 20) * 1.4), left = pad + (r.indent || 0), available = width - pad - left;
       probe.font = f;
       const rw = r.right ? probe.measureText(r.right).width : 0;
       // A very long amount goes on its own line so it never overlaps the label.
-      const stacked = r.right && rw > (width - pad * 2) * .6;
-      const lines = wrap(r.text || '', width - pad * 2 - (r.right && !stacked ? rw + 18 : 0), f);
+      const stacked = r.right && rw > available * .6;
+      const lines = wrap(r.text || '', available - (r.right && !stacked ? rw + 18 : 0), f);
       lines.forEach((line, i) => {
         const at = y + i * h;
-        ops.push(c => { c.font = f; c.fillStyle = '#000'; c.textAlign = r.center ? 'center' : 'left'; c.fillText(line, r.center ? width / 2 : pad, at); });
+        ops.push(c => { c.font = f; c.fillStyle = '#000'; c.textAlign = r.center ? 'center' : 'left'; c.fillText(line, r.center ? width / 2 : left, at); });
       });
       if (r.right) {
         const at = y + (stacked ? lines.length * h : 0);
-        ops.push(c => { c.font = f; c.fillStyle = '#000'; c.textAlign = 'right'; c.fillText(r.right, width - pad, at, width - pad * 2); });
+        ops.push(c => { c.font = f; c.fillStyle = '#000'; c.textAlign = 'right'; c.fillText(r.right, width - pad, at, available); });
       }
       y += (lines.length + (stacked ? 1 : 0)) * h;
     }
@@ -148,12 +149,34 @@ const Docs = (() => {
     return watermark(render(700, rows), shop.name);
   }
   function agreement(shop, a, signatureImage) {
-    const rows = [...head(shop), { text: 'CREDIT SALE AGREEMENT', size: 26, bold: true, center: true }, { text: a.no, center: true }, { rule: true },
-      { text: 'Customer', right: a.customer }, { text: 'Item or service', right: a.item }, { text: 'Credit amount', right: fmt(shop, a.amount) }, { text: 'Payment due', right: a.due }, { rule: true },
-      ...String(a.terms).split(/\n+/).map(text => ({ text, size: 16 })), { rule: true },
-      { text: 'Customer signature', size: 16, bold: true }, { signatureBox: 'customer', height: 100 },
+    const date = new Date(a.at).toLocaleDateString('en-GB', { timeZone: shop.timezone, dateStyle: 'long' });
+    const clauseRows = String(a.terms).split(/\n+/).map(line => line.trim()).filter(Boolean).map(line => {
+      const heading = /^(\d+)\.\s+(.+)$/.exec(line);
+      const subclause = /^\d+\.\d+\s+/.test(line);
+      if (heading && !subclause) return { text: `${heading[1]}.    ${heading[2].toUpperCase()}`, size: 17, bold: true, gapBefore: 13 };
+      return { text: line, size: 16, indent: subclause ? 28 : 18, gapBefore: 3 };
+    });
+    const rows = [
+      { text: 'CREDIT SALE AGREEMENT', size: 28, bold: true, center: true, gapBefore: 8 },
+      { text: a.no, size: 14, center: true }, { rule: true },
+      { text: `This Credit Sale Agreement (the Agreement) is made on ${date}.`, size: 16, gapBefore: 10 },
+      { text: 'BETWEEN:', size: 16, bold: true, gapBefore: 18 },
+      { text: `${shop.name} (the Business), with contact details ${[shop.address, shop.phone, shop.email].filter(Boolean).join(', ') || 'recorded in the business records'}.`, size: 16, indent: 112 },
+      { text: 'AND:', size: 16, bold: true, gapBefore: 16 },
+      { text: `${a.customer} (the Customer), who is receiving the item or service described in this Agreement.`, size: 16, indent: 112 },
+      { text: 'The Business and the Customer are together referred to as the Parties.', size: 16, gapBefore: 18 },
+      { text: `WHEREAS, the Customer has requested to receive ${a.item} from the Business on credit; and`, size: 16, gapBefore: 12 },
+      { text: `WHEREAS, the Parties wish to record the amount due and the payment terms in writing.`, size: 16, gapBefore: 8 },
+      { text: 'NOW, THEREFORE, the Parties agree as follows:', size: 16, bold: true, gapBefore: 18 },
+      { text: 'AGREED SALE DETAILS', size: 18, bold: true, gapBefore: 18 },
+      { text: 'Item or service', right: a.item, size: 16 }, { text: 'Credit amount', right: fmt(shop, a.amount), size: 16 }, { text: 'Payment due date', right: a.due, size: 16 },
+      { rule: true }, ...clauseRows, { rule: true },
+      { text: 'SIGNATURES', size: 18, bold: true, gapBefore: 8 },
+      { text: 'Customer signature', size: 16, bold: true, gapBefore: 8 }, { signatureBox: 'customer', height: 100 },
+      { text: `For ${a.companySigner || shop.name}`, size: 16, bold: true, gapBefore: 12 },
       { text: `Company signature: digitally authorized by ${a.companySigner || shop.name}`, size: 16 },
-      { text: `Created ${when(shop, a.at)}`, size: 14, center: true }];
+      { text: `Agreement created ${when(shop, a.at)}`, size: 14, center: true, gapBefore: 18 }
+    ];
     const canvas = render(794, rows), box = canvas.documentBoxes.customer;
     if (signatureImage && box) {
       const c = canvas.getContext('2d'), scale = 2;
