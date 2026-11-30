@@ -611,7 +611,7 @@ function labels(list) {
 /* ---------- customer book and stock audit ---------- */
 async function viewAgreements() {
   const agreements = await api('/api/agreements');
-  $('main').innerHTML = `<div class="row between"><div><h1>Credit agreements</h1><p class="muted">AI drafts are review-required and are not legal advice.</p></div><button class="primary" id="newagreement">Create agreement</button></div><div style="margin-top:1rem">${agreements.map(a => `<div class="card"><div class="row between"><div><b>${esc(a.no)}</b><div class="small muted">${esc(a.customer)} · ${esc(a.item)} · due ${esc(a.due)}</div></div><b>${money(a.amount)}</b></div><div class="row"><button data-agreement="${a.id}">Open / print / download</button>${a.signatureUrl ? `<a class="btn" href="${esc(a.signatureUrl)}" target="_blank" rel="noopener">Customer signature</a>` : ''}</div></div>`).join('') || '<div class="card"><p class="muted">No credit agreements yet.</p></div>'}</div>`;
+  $('main').innerHTML = `<div class="row between"><div><h1>Credit agreements</h1><p class="muted">AI drafts are review-required and are not legal advice.</p></div><button class="primary" id="newagreement">Create agreement</button></div><div style="margin-top:1rem">${agreements.map(a => `<div class="card"><div class="row between"><div><b>${esc(a.no)}</b><div class="small muted">${esc(a.customer)} · ${esc(a.item)} · due ${esc(a.due)}</div></div><b>${money(a.amount)}</b></div><div class="row"><button data-agreement="${a.id}">Open / print / download</button>${a.signatureData ? '<span class="badge">signature saved</span>' : a.signatureUrl ? `<a class="btn" href="${esc(a.signatureUrl)}" target="_blank" rel="noopener">Customer signature</a>` : ''}</div></div>`).join('') || '<div class="card"><p class="muted">No credit agreements yet.</p></div>'}</div>`;
   on('[data-agreement]', async el => { const a = agreements.find(x => x.id === el.dataset.agreement); await openAgreementDocument(a); });
   on('#newagreement', () => agreementForm());
 }
@@ -624,8 +624,8 @@ function documentImage(source) {
 }
 async function openAgreementDocument(agreement, signatureData = '') {
   let signatureImage = null;
-  if (signatureData || agreement.signatureUrl) {
-    try { signatureImage = await documentImage(signatureData || agreement.signatureUrl); }
+  if (signatureData || agreement.signatureData || agreement.signatureUrl) {
+    try { signatureImage = await documentImage(signatureData || agreement.signatureData || agreement.signatureUrl); }
     catch (error) { toast(error.message, true); }
   }
   docModal(agreement.no, Docs.agreement(me.shop, agreement, signatureImage), `${me.shop.name}-${agreement.no}`.replace(/[^\w-]+/g, '_'));

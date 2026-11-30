@@ -622,9 +622,14 @@ route('POST', '/api/agreements', 'lead', ({ ctx, b }) => {
   const customer = text(b.customer, 80), item = text(b.item, 120), due = text(b.due, 30), terms = professionalAgreement(b.terms);
   const amount = money(b.amount, 'Credit amount');
   need(customer && item && due && terms, 'Customer, item, due date, and reviewed agreement are required');
-  const signature = savePhoto(ctx.shop.id, b.signatureData);
+  // Vercel's local files can disappear between requests. Keep the compact
+  // customer signature with the signed agreement so it can always be printed
+  // from Firestore on another device or serverless instance.
+  const signatureData = String(b.signatureData || '');
+  need(signatureData.length <= 250000, 'Customer signature is too large. Please clear it and sign again.');
+  const signature = savePhoto(ctx.shop.id, signatureData);
   need(signature, 'Customer signature is required before saving');
-  const agreement = { id: id(), shopId: ctx.shop.id, no: `AGR-${String((ctx.shop.counters.agreement = (ctx.shop.counters.agreement || 0) + 1)).padStart(5, '0')}`, customer, item, amount, due, terms, signature, at: Date.now(), by: ctx.user.name, companySigner: ctx.shop.name };
+  const agreement = { id: id(), shopId: ctx.shop.id, no: `AGR-${String((ctx.shop.counters.agreement = (ctx.shop.counters.agreement || 0) + 1)).padStart(5, '0')}`, customer, item, amount, due, terms, signature, signatureData, at: Date.now(), by: ctx.user.name, companySigner: ctx.shop.name };
   db.agreements.push(agreement); log(ctx, `Saved signed credit agreement ${agreement.no} for ${customer}`);
   return { ...agreement, signatureUrl: `/photos/${signature}` };
 });

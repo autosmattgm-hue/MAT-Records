@@ -49,6 +49,10 @@ worker uses the `MAT-...` shop registration code + their own username + their
 own password. Products and permitted shop data are shared through Firestore;
 they are not copied manually between devices.
 
+Signed credit agreements keep the customer signature together with the
+agreement record in Firestore, so the signature appears when the document is
+opened, printed, or downloaded from any authorized device.
+
 For safe financial records, each offline receipt or invoice receives its final number only after synchronization. A device must connect and sign in once before offline use, and the boss should open any required report once while online before expecting that exact cached report offline. AI drafting and payment-provider actions always need an internet connection.
 
 ## 3. Put it online (needed for staff phones and "Download app")
