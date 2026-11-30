@@ -156,19 +156,31 @@ function money(v, label = 'Amount') {
   need(v !== '' && v !== null && Number.isFinite(n) && n >= 0 && n <= 1e12, `${label} is not a valid amount`);
   return Math.round(n * 100);
 }
+// Agreement drafts are printed directly onto a signed business document.
+// Keep them clean plain text even when an AI provider replies in Markdown.
+function professionalAgreement(value) {
+  return text(value, 6000)
+    .replace(/\r/g, '')
+    .replace(/\*+/g, '')
+    .replace(/^\s*(?:[-•]+)\s*/gm, '')
+    .replace(/^\s*#{1,6}\s*/gm, '')
+    .replace(/\n{3,}/g, '\n\n')
+    .trim();
+}
 async function creditDraft(ctx, b) {
   const customer = text(b.customer, 80), item = text(b.item, 120), due = text(b.due, 30), notes = text(b.notes, 800);
   const amount = money(b.amount, 'Credit amount');
   need(customer && item && due, 'Customer, item, and payment due date are required');
   const facts = `Business: ${ctx.shop.name}\nCustomer: ${customer}\nItem or service: ${item}\nCredit amount: ${ctx.shop.currency} ${(amount / 100).toFixed(2)}\nPayment due: ${due}\nExtra agreed details: ${notes || 'None'}`;
-  const fallback = `CREDIT SALE AGREEMENT\n\n${facts}\n\nThe customer confirms receipt of the item or service and agrees to pay the full stated credit amount by the due date. Any payment arrangement, late charge, return, cancellation, and applicable consumer-protection requirement must be written in the extra agreed details above or added by the business before signing. Both parties should keep a copy of this agreement.\n\nThis template is general business information, not legal advice. The business must review it and obtain local legal advice where needed.`;
+  const fallback = `CREDIT SALE AGREEMENT\n\n1. Credit sale\nThe business agrees to provide the item or service described above to the customer on credit. The customer confirms receipt of that item or service.\n\n2. Amount and payment date\nThe customer agrees to pay the full credit amount stated above on or before the payment due date stated above.\n\n3. Additional agreed terms\n${notes || 'No additional written terms have been provided.'}\n\n4. Changes to this agreement\nAny change to this agreement must be written down and accepted by both the customer and the business before it takes effect.\n\n5. Copies and review\nThe customer and the business should each keep a copy of this signed agreement. The business has reviewed this document before presenting it for signature.\n\nImportant notice\nThis is a general business template and must be reviewed for local legal and consumer-protection requirements before signing.`;
   if (!process.env.NVIDIA_API_KEY) return { text: fallback, ai: false, notice: 'AI is not configured. A safe review-required template was created.' };
   const controller = new AbortController(), timer = setTimeout(() => controller.abort(), 20000);
   try {
-    const response = await fetch('https://integrate.api.nvidia.com/v1/chat/completions', { method: 'POST', signal: controller.signal, headers: { Authorization: `Bearer ${process.env.NVIDIA_API_KEY}`, Accept: 'application/json', 'Content-Type': 'application/json' }, body: JSON.stringify({ model: process.env.NVIDIA_MODEL || 'nvidia/nemotron-3.5-bolt-e4b', temperature: 0.2, max_tokens: 900, messages: [{ role: 'system', content: 'Draft plain-language credit sale agreements. Do not claim to be a lawyer or give jurisdiction-specific legal advice. Include only facts given, require business review, and finish with a short non-legal-advice notice.' }, { role: 'user', content: facts }] }) });
+    const response = await fetch('https://integrate.api.nvidia.com/v1/chat/completions', { method: 'POST', signal: controller.signal, headers: { Authorization: `Bearer ${process.env.NVIDIA_API_KEY}`, Accept: 'application/json', 'Content-Type': 'application/json' }, body: JSON.stringify({ model: process.env.NVIDIA_MODEL || 'nvidia/nemotron-3.5-bolt-e4b', temperature: 0.15, max_tokens: 1000, messages: [{ role: 'system', content: 'You draft polished business credit-sale agreements for human review. Write formal, clear, professional plain text suitable for printing and signing. Use this exact structure: CREDIT SALE AGREEMENT, then numbered clauses for Credit Sale, Amount and Payment Date, Additional Agreed Terms, Changes to this Agreement, Copies and Review, then Important Notice. Use only the supplied facts. Do not invent laws, fees, penalties, witnesses, addresses, governing law, or legal rights. Do not claim to be a lawyer and do not give jurisdiction-specific legal advice. Never use Markdown, asterisks, hash marks, bullet symbols, or conversational AI wording. End with a short notice that the business must review for local legal and consumer-protection requirements before signing.' }, { role: 'user', content: facts }] }) });
     const json = await response.json().catch(() => ({}));
-    if (!response.ok || !text(json?.choices?.[0]?.message?.content, 6000)) throw new Error('AI provider unavailable');
-    return { text: text(json.choices[0].message.content, 6000), ai: true, notice: 'AI draft only. Review every term before signing.' };
+    const drafted = professionalAgreement(json?.choices?.[0]?.message?.content);
+    if (!response.ok || !drafted) throw new Error('AI provider unavailable');
+    return { text: drafted, ai: true, notice: 'Professional AI draft created. Review every term before signing.' };
   } catch { return { text: fallback, ai: false, notice: 'NVIDIA AI was unavailable. A safe review-required template was created.' }; }
   finally { clearTimeout(timer); }
 }
@@ -606,7 +618,7 @@ route('GET', '/api/agreements', 'lead', ({ ctx }) => mine(db.agreements, ctx).sl
 route('GET', '/api/agreements/ai-status', 'lead', () => ({ configured: Boolean(process.env.NVIDIA_API_KEY), provider: 'NVIDIA NIM', model: process.env.NVIDIA_MODEL || 'nvidia/nemotron-3.5-bolt-e4b' }));
 route('POST', '/api/agreements/draft', 'lead', async ({ ctx, b }) => creditDraft(ctx, b));
 route('POST', '/api/agreements', 'lead', ({ ctx, b }) => {
-  const customer = text(b.customer, 80), item = text(b.item, 120), due = text(b.due, 30), terms = text(b.terms, 6000);
+  const customer = text(b.customer, 80), item = text(b.item, 120), due = text(b.due, 30), terms = professionalAgreement(b.terms);
   const amount = money(b.amount, 'Credit amount');
   need(customer && item && due && terms, 'Customer, item, due date, and reviewed agreement are required');
   const signature = savePhoto(ctx.shop.id, b.signatureData);
