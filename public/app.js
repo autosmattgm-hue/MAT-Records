@@ -44,7 +44,7 @@ async function api(url, method = 'GET', body) {
       if (cached) return cached;
       throw new Error('This information has not been downloaded to this device yet. Connect once, then it will be available offline.');
     }
-    const canQueue = me && offlineScope && !['/api/logout', '/api/login', '/api/register', '/api/recover', '/api/unlock', '/api/lock', '/api/agreements/draft'].includes(url);
+    const canQueue = me && offlineScope && !['/api/logout', '/api/login', '/api/register', '/api/recover', '/api/unlock', '/api/lock', '/api/agreements/draft', '/api/ai/assistant'].includes(url);
     if (!canQueue) throw new Error('This action needs a connection to the server.');
     await OfflineStore.enqueue({ scope: offlineScope, url, method, body }); updateSyncStatus();
     return { offlineQueued: true, type: body?.type, no: 'OFFLINE-SAVED' };
@@ -76,7 +76,7 @@ async function syncOfflineChanges() {
 }
 async function prepareOfflineData() {
   if (!navigator.onLine || !me || !offlineScope) return;
-  const urls = ['/api/dashboard', '/api/products', '/api/open', '/api/documents?type=sale', '/api/documents?type=invoice', '/api/credits', '/api/attendance', '/api/notices', '/api/mailbox'];
+  const urls = ['/api/dashboard', '/api/products', '/api/open', '/api/documents?type=sale', '/api/documents?type=invoice', '/api/credits', '/api/attendance', '/api/notices', '/api/mailbox', '/api/ai/status'];
   if (lead()) urls.push('/api/customers', '/api/inventory', '/api/agreements', '/api/expenses', '/api/suppliers', '/api/losses');
   if (boss()) urls.push('/api/staff', '/api/cash-counts');
   const downloaded = await Promise.allSettled(urls.map(url => api(url)));
@@ -151,7 +151,9 @@ function bindPhoto(root) {
   input.onchange = () => state.busy = run(async () => {
     state.data = null;
     if (!input.files[0]) return;
-    state.data = draw(await loadImage(input.files[0]), 900).toDataURL('image/jpeg', .75);
+    // Small, compressed JPEGs remain available after a serverless restart and
+    // fit safely inside the shared encrypted record store.
+    state.data = draw(await loadImage(input.files[0]), 480).toDataURL('image/jpeg', .62);
     const p = root.querySelector('[data-preview]'); p.src = state.data; p.hidden = false;
   });
   return state;
@@ -250,19 +252,21 @@ function shell() {
   $('#app').innerHTML = `<header><div class="inner"><div class="row between">
       <div class="brand"><img src="/icon-192.png" alt=""><div><div>MAT Records</div><div class="small muted">${esc(me.shop.name)} · ${esc(me.user.name)} <span class="badge">${esc(me.user.role)}</span></div></div></div>
       <div class="row"><span class="badge" id="offline-sync" hidden></span><button id="syncnow" title="Download permitted data and send saved offline changes">Sync</button>${themeSelect()}<button id="logout">Sign out</button></div></div>
-    <nav>${tabs.map(([k, n]) => `<button data-tab="${k}">${n}</button>`).join('')}${!me.shop.locked || boss() ? `${lead() ? '<button data-tab="expenses">Expenses</button><button data-tab="suppliers">Suppliers</button><button data-tab="losses">Loss &amp; damage</button>' : ''}<button data-tab="attendance">Attendance</button><button data-tab="cash">Cash count</button><button data-tab="mailbox">Mailbox</button>${boss() ? '<button data-tab="profit">Profit</button>' : ''}` : ''}</nav></div></header><main></main><div id="cartbar"></div>`;
+    <nav>${tabs.map(([k, n]) => `<button data-tab="${k}">${n}</button>`).join('')}${!me.shop.locked || boss() ? `${lead() ? '<button data-tab="expenses">Expenses</button><button data-tab="suppliers">Suppliers</button><button data-tab="losses">Loss &amp; damage</button>' : ''}<button data-tab="attendance">Attendance</button><button data-tab="cash">Cash count</button><button data-tab="mailbox">Mailbox</button><button data-tab="ai">Business AI</button>${boss() ? '<button data-tab="profit">Profit</button>' : ''}` : ''}</nav></div></header><main></main><div id="cartbar"></div>`;
   on('[data-tab]', el => go(el.dataset.tab));
   on('#logout', async () => { await api('/api/logout', 'POST', {}); me = null; cart.clear(); showAuth('login'); });
   on('#syncnow', async () => { await syncOfflineChanges(); await prepareOfflineData(); toast('This device has been synchronized for offline work.'); });
   updateSyncStatus();
 }
-async function go(name) {
+async function go(name, quiet = false) {
   if (tab === 'records' && name !== 'records' && boss()) await api('/api/lock', 'POST', {});
   tab = name;
   document.querySelectorAll('[data-tab]').forEach(b => b.classList.toggle('on', b.dataset.tab === name));
+  if (!quiet) {
   $('main').innerHTML = '<p class="muted">Loading…</p>';
+  }
   $('#cartbar').innerHTML = '';
-  await ({ dashboard: viewDashboard, sell: viewSell, open: viewOpen, receipts: () => viewDocuments('sale'), products: viewProducts, customers: viewCustomers, expenses: viewExpenses, suppliers: viewSuppliers, losses: viewLosses, attendance: viewAttendance, cash: viewCash, profit: viewProfit, mailbox: viewMailbox, notices: viewNotices, records: viewRecords, staff: viewStaff, settings: viewSettings, credit: viewCredit, agreements: viewAgreements, account: viewAccount })[name]();
+  await ({ dashboard: viewDashboard, sell: viewSell, open: viewOpen, receipts: () => viewDocuments('sale'), products: viewProducts, customers: viewCustomers, expenses: viewExpenses, suppliers: viewSuppliers, losses: viewLosses, attendance: viewAttendance, cash: viewCash, profit: viewProfit, mailbox: viewMailbox, ai: viewAi, notices: viewNotices, records: viewRecords, staff: viewStaff, settings: viewSettings, credit: viewCredit, agreements: viewAgreements, account: viewAccount })[name]();
 }
 async function refreshActiveView() {
   // Never replace a sale/cart, a protected report, an open dialog, or a form
@@ -272,7 +276,7 @@ async function refreshActiveView() {
   if (active && active.matches('input, textarea, select, [contenteditable="true"]')) return;
   autoRefreshing = true;
   const y = window.scrollY;
-  try { me = await api('/api/me'); await go(tab); window.scrollTo(0, y); }
+  try { me = await api('/api/me'); await go(tab, true); window.scrollTo(0, y); }
   catch {}
   finally { autoRefreshing = false; }
 }
@@ -303,7 +307,7 @@ async function viewDashboard() {
 }
 
 /* ---------- selling ---------- */
-const picture = p => p.photo ? `<img class="pic" src="/photos/${esc(p.photo)}" alt="${esc(p.name)}" loading="lazy">` : `<div class="pic" aria-hidden="true">${esc(p.name.slice(0, 2).toUpperCase())}</div>`;
+const picture = p => (p.photoData || p.photo) ? `<img class="pic" src="${p.photoData ? esc(p.photoData) : `/photos/${esc(p.photo)}`}" alt="${esc(p.name)}" loading="lazy">` : `<div class="pic" aria-hidden="true">${esc(p.name.slice(0, 2).toUpperCase())}</div>`;
 const stockText = p => p.stock === null ? '' : `<span class="small ${p.stock <= (Number.isInteger(p.minStock) ? p.minStock : 5) ? 'low' : 'muted'}">${p.stock === 0 ? 'Out of stock' : p.stock + ' in stock'}${p.minStock !== undefined ? ` · alert at ${p.minStock}` : ''}</span>`;
 const matches = p => !search || [p.name, p.code, p.sku, p.category, p.brand, p.description, p.barcode].join(' ').toLowerCase().includes(search.toLowerCase());
 
@@ -348,7 +352,7 @@ function openCart() {
     <div class="row"><button class="primary grow" data-type="sale">Sold</button><button class="grow" data-type="process">In process</button><button class="grow" data-type="invoice">Create invoice</button></div></form>`);
   m.querySelectorAll('[data-qty]').forEach(i => i.onchange = () => { cart.set(i.dataset.qty, Math.max(1, Math.floor(+i.value) || 1)); i.value = cart.get(i.dataset.qty); $('#sub').textContent = Docs.fmt(me.shop, cartTotal()); cartBar(); });
   on('[data-remove]', el => { cart.delete(el.dataset.remove); cartBar(); openCart(); }, m);
-  const photo = bindPhoto(m);
+  const photo = bindPhoto(m); if (p?.photoData) { const preview = m.querySelector('[data-preview]'); preview.src = p.photoData; preview.hidden = false; }
   const form = m.querySelector('form'); form.onsubmit = e => e.preventDefault();
   let requestId = uid(), sending = false;
   on('[data-type]', async el => {
@@ -689,6 +693,11 @@ function showMailboxAlarm(messages) {
 async function checkMailbox() {
   if (!me || !navigator.onLine || document.hidden || modalOpen()) return;
   try { const unread = await api('/api/mailbox?unread=1'); const key = unread.map(x => x.id).join(','); if (key && key !== lastMailAlert) { lastMailAlert = key; showMailboxAlarm(unread); } if (!key) lastMailAlert = ''; } catch {}
+}
+async function viewAi() {
+  const status = await api('/api/ai/status'); const history = [];
+  const render = () => { $('main').innerHTML = `<section style="max-width:900px;margin:auto"><div style="background:linear-gradient(135deg,#123cce,#08bde8);color:#fff;border-radius:20px 20px 0 0;padding:1.3rem"><div class="row between"><div><p class="eyebrow" style="color:#dff8ff">MAT RECORDS</p><h1 style="margin:0">Business Boss AI</h1><p style="margin:.35rem 0 0">Your store-aware business assistant</p></div><div style="font-size:2.5rem">✦</div></div></div><div class="card" style="margin:0;border-radius:0 0 20px 20px;min-height:380px"><p class="small muted">${status.configured ? `Connected to ${esc(status.provider)}. Store answers follow your ${esc(me.user.role)} permissions.` : 'AI setup is not complete. Add NVIDIA_API_KEY on the server to enable live answers.'}</p><div id="ai-chat" style="display:grid;gap:.7rem;margin:1rem 0">${history.length ? history.map(x => `<div style="justify-self:${x.who === 'you' ? 'end' : 'start'};max-width:82%;padding:.8rem 1rem;border-radius:16px;background:${x.who === 'you' ? '#1167ed' : '#eef3fb'};color:${x.who === 'you' ? '#fff' : '#112'};white-space:pre-wrap">${esc(x.text)}</div>`).join('') : '<div style="padding:1rem;background:#eef3fb;border-radius:16px"><b>Hello — I am Business Boss AI.</b><br>Ask about products, stock, sales process, customer service, or business growth.</div>'}</div><form id="ai-form" class="row" style="align-items:end"><label class="grow">Ask Business Boss AI<textarea name="question" required maxlength="1600" rows="3" placeholder="For example: Which products should I reorder, and how can I improve sales?"></textarea></label><button class="primary" type="submit">Send</button></form>${!boss() ? '<p><button id="askboss">Send a question to the boss</button></p>' : '<p class="small muted">Boss: use Records, Profit, and Mailbox for protected operational reports and team decisions.</p>'}</div></section>`; onSubmit($('#ai-form'), async v => { history.push({ who: 'you', text: v.question }); render(); const box = $('#ai-chat'); box.lastElementChild?.scrollIntoView({ block: 'nearest' }); const result = await api('/api/ai/assistant', 'POST', { question: v.question }); history.push({ who: 'ai', text: result.answer }); render(); }); on('#askboss', () => { const m = modal('Question for the boss', `<form>${field('Subject', 'subject', 'required maxlength="120"')}<label>Message<textarea name="message" required maxlength="1200" rows="5"></textarea></label><button class="primary" type="submit">Send to boss</button></form>`); onSubmit(m.querySelector('form'), async v => { await api('/api/mailbox/to-boss', 'POST', v); closeModal(); toast('Your question was sent to the boss mailbox.'); }); }); };
+  render();
 }
 async function viewMailbox() {
   const rows = await api('/api/mailbox'); const staff = boss() ? await api('/api/staff') : [];

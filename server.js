@@ -185,6 +185,20 @@ async function creditDraft(ctx, b) {
   } catch { return { text: fallback, ai: false, notice: 'NVIDIA AI was unavailable. A safe review-required template was created.' }; }
   finally { clearTimeout(timer); }
 }
+async function businessAssistant(ctx, question) {
+  const products = mine(db.products, ctx).filter(p => !p.archived).slice(0, 80).map(p => `${p.name}: ${ctx.shop.currency} ${(p.price / 100).toFixed(2)}${p.stock === null ? '' : `, stock ${p.stock}`}`).join('\n');
+  const today = businessDay(ctx.shop); const own = ctx.user.role === 'worker' ? db.txns.filter(t => t.shopId === ctx.shop.id && t.byId === ctx.user.id && t.day === today) : [];
+  const sales = ctx.user.role === 'boss' ? mine(db.txns, ctx).filter(t => t.type === 'sale' && t.status === 'completed' && t.day === today) : own;
+  const facts = `Business: ${ctx.shop.name}\nUser role: ${ctx.user.role}\nToday: ${today}\nVisible sale count today: ${sales.length}\nVisible sales total: ${ctx.shop.currency} ${(sales.reduce((n, t) => n + t.total, 0) / 100).toFixed(2)}\nProducts:\n${products || 'No products recorded.'}`;
+  if (!process.env.NVIDIA_API_KEY) return { ai: false, answer: `AI is not configured on the server. I can still show store information: ${facts.replace(/\n/g, '; ')}` };
+  const controller = new AbortController(), timer = setTimeout(() => controller.abort(), 25000);
+  try {
+    const response = await fetch('https://integrate.api.nvidia.com/v1/chat/completions', { method: 'POST', signal: controller.signal, headers: { Authorization: `Bearer ${process.env.NVIDIA_API_KEY}`, 'Content-Type': 'application/json' }, body: JSON.stringify({ model: process.env.NVIDIA_MODEL || 'nvidia/nemotron-3.5-bolt-e4b', temperature: .25, max_tokens: 900, messages: [{ role: 'system', content: 'You are MAT Business Boss AI, a practical, professional business operations assistant. Answer business questions clearly and help the user work inside this store. Use only the store facts provided for store-specific claims. Never invent records, money, customers, staff information, legal advice, or actions you did not perform. Respect the user role: workers must not receive confidential business-wide totals or product cost data. For general business advice, be clear it is guidance, not professional legal, tax, or financial advice. Use short headings and plain text, not markdown tables.' }, { role: 'user', content: `${facts}\n\nQuestion: ${question}` }] }) });
+    const json = await response.json().catch(() => ({})); const answer = text(json?.choices?.[0]?.message?.content, 7000);
+    if (!response.ok || !answer) throw new Error('AI provider unavailable'); return { ai: true, answer };
+  } catch { return { ai: false, answer: 'Business Boss AI is temporarily unavailable. Check the NVIDIA_API_KEY and model in the server environment, then try again.' }; }
+  finally { clearTimeout(timer); }
+}
 
 /* ---------- attempt limits (stops password and PIN guessing) ---------- */
 const tries = new Map();
@@ -494,7 +508,9 @@ route('POST', '/api/products', 'lead', ({ ctx, b }) => {
   need(ctx.user.role === 'boss' || ctx.shop.managerCanAdd, 'The boss has not allowed managers to add products', 403);
   const fields = productFields(ctx, b);
   let code; do code = randomCode(8); while (db.products.some(p => p.code === code));
-  const p = { id: id(), shopId: ctx.shop.id, code, ...fields, photo: savePhoto(ctx.shop.id, b.photoData), archived: false, createdBy: ctx.user.name, createdAt: Date.now() };
+  // Keep a compressed image with the product record so it survives Vercel
+  // restarts. The old file name is retained only for existing local installs.
+  const p = { id: id(), shopId: ctx.shop.id, code, ...fields, photo: savePhoto(ctx.shop.id, b.photoData), photoData: inlineCustomerPhoto(b.photoData), archived: false, createdBy: ctx.user.name, createdAt: Date.now() };
   db.products.push(p);
   if (p.stock !== null && p.stock > 0) movement(ctx, p, p.stock, 'Opening stock');
   log(ctx, `Added product "${p.name}" at ${(p.price / 100).toFixed(2)}`);
@@ -517,8 +533,9 @@ route('PUT', '/api/products/:id', 'lead', ({ ctx, b, params }) => {
   }
   if (f.name !== p.name) log(ctx, `Renamed "${p.name}" to "${f.name}"`);
   const photo = b.photoData ? savePhoto(ctx.shop.id, b.photoData) : (b.removePhoto ? null : p.photo);
+  const photoData = b.photoData ? inlineCustomerPhoto(b.photoData) : (b.removePhoto ? '' : (p.photoData || ''));
   if (photo !== p.photo) log(ctx, `Changed photo of "${f.name}"`);
-  Object.assign(p, f, { photo });
+  Object.assign(p, f, { photo, photoData });
   return publicProduct(ctx, p);
 });
 route('DELETE', '/api/products/:id', 'boss', ({ ctx, params }) => {
@@ -741,6 +758,14 @@ route('POST', '/api/mailbox', 'boss', ({ ctx, b }) => {
 });
 route('POST', '/api/mailbox/:id/read', 'any', ({ ctx, params }) => { const entry = mine(db.messages, ctx).find(m => m.id === params.id && !m.archived && visibleMessage(ctx, m)); need(entry, 'Message not found', 404); entry.readBy = entry.readBy || {}; entry.readBy[ctx.user.id] = Date.now(); return mailboxItem(ctx, entry); });
 route('DELETE', '/api/mailbox/:id', 'boss', ({ ctx, params }) => { const entry = mine(db.messages, ctx).find(m => m.id === params.id && !m.archived); need(entry, 'Message not found', 404); entry.archived = true; log(ctx, 'Deleted a mailbox message'); return {}; });
+route('POST', '/api/mailbox/to-boss', 'any', ({ ctx, b }) => {
+  need(ctx.user.role !== 'boss', 'The boss can use the mailbox directly'); const subject = text(b.subject, 120), message = text(b.message, 1200); need(subject && message, 'Enter a subject and message');
+  const owner = mine(db.users, ctx).find(u => u.role === 'boss'); need(owner, 'Business owner account not found', 404);
+  const entry = { id: id(), shopId: ctx.shop.id, subject: `Staff request: ${subject}`, message, target: '', recipientId: owner.id, recipientName: owner.name, at: Date.now(), by: ctx.user.name, byId: ctx.user.id, readBy: { [ctx.user.id]: Date.now() } };
+  db.messages.push(entry); log(ctx, `${ctx.user.name} sent a message to the boss`); return entry;
+});
+route('GET', '/api/ai/status', 'any', () => ({ configured: Boolean(process.env.NVIDIA_API_KEY), provider: 'NVIDIA NIM', model: process.env.NVIDIA_MODEL || 'nvidia/nemotron-3.5-bolt-e4b' }));
+route('POST', '/api/ai/assistant', 'any', async ({ ctx, b }) => { const question = text(b.question, 1600); need(question, 'Ask Business Boss AI a question'); return businessAssistant(ctx, question); });
 route('GET', '/api/profit', 'boss', ({ ctx, query }) => {
   const from = /^\d{4}-\d\d-\d\d$/.test(query.get('from') || '') ? query.get('from') : businessDay(ctx.shop); const to = /^\d{4}-\d\d-\d\d$/.test(query.get('to') || '') ? query.get('to') : from; need(from <= to, 'Start date must be before end date');
   const sales = mine(db.txns, ctx).filter(t => t.type === 'sale' && t.status === 'completed' && t.day >= from && t.day <= to);
