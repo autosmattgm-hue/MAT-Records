@@ -31,7 +31,7 @@ fs.mkdirSync(PHOTOS, { recursive: true });
 fs.mkdirSync(path.join(DATA, 'backups'), { recursive: true });
 
 /* ---------- storage ---------- */
-const emptyDb = () => ({ shops: [], users: [], sessions: {}, products: [], txns: [], log: [], customers: [], inventory: [], agreements: [], credits: [], expenses: [], suppliers: [], cashCounts: [], attendance: [], losses: [], notices: [], messages: [] });
+const emptyDb = () => ({ shops: [], users: [], sessions: {}, products: [], txns: [], log: [], customers: [], inventory: [], agreements: [], credits: [], expenses: [], suppliers: [], cashCounts: [], attendance: [], losses: [], notices: [], messages: [], purchaseOrders: [], returns: [], deliveries: [], approvals: [], backups: [] });
 // Vercel environment variables are strings.  Accept either the three
 // individual service-account fields, or one complete service-account JSON
 // value. The latter is easier to paste safely in the Vercel dashboard and
@@ -73,7 +73,7 @@ if (!firestoreEnabled && fs.existsSync(DB_FILE)) db = JSON.parse(fs.readFileSync
 // Forward-compatible migration for stores created before inventory and customer
 // records were introduced. Existing records are preserved exactly as they are.
 function normalizeDb() {
-  for (const key of ['shops', 'users', 'products', 'txns', 'log', 'customers', 'inventory', 'agreements', 'credits', 'expenses', 'suppliers', 'cashCounts', 'attendance', 'losses', 'notices', 'messages']) {
+  for (const key of ['shops', 'users', 'products', 'txns', 'log', 'customers', 'inventory', 'agreements', 'credits', 'expenses', 'suppliers', 'cashCounts', 'attendance', 'losses', 'notices', 'messages', 'purchaseOrders', 'returns', 'deliveries', 'approvals', 'backups']) {
     if (!Array.isArray(db[key])) db[key] = [];
   }
   if (!db.sessions || typeof db.sessions !== 'object' || Array.isArray(db.sessions)) db.sessions = {};
@@ -764,7 +764,7 @@ route('GET', '/api/expenses', 'lead', ({ ctx }) => mine(db.expenses, ctx).slice(
 route('POST', '/api/expenses', 'lead', ({ ctx, b }) => {
   const amount = money(b.amount, 'Expense amount'), category = text(b.category, 60), description = text(b.description, 240), paidTo = text(b.paidTo, 100);
   need(category && description, 'Expense category and description are required'); const day = /^\d{4}-\d\d-\d\d$/.test(b.day || '') ? b.day : businessDay(ctx.shop);
-  const entry = { id: id(), shopId: ctx.shop.id, amount, category, description, paidTo, day, at: Date.now(), by: ctx.user.name, byId: ctx.user.id };
+  const entry = { id: id(), shopId: ctx.shop.id, amount, category, description, paidTo, receiptData: inlineCustomerPhoto(b.receiptData), day, at: Date.now(), by: ctx.user.name, byId: ctx.user.id };
   db.expenses.push(entry); log(ctx, `Recorded expense: ${category} (${ctx.shop.currency} ${(amount / 100).toFixed(2)})`); return entry;
 });
 route('DELETE', '/api/expenses/:id', 'boss', ({ ctx, params }) => { const i = db.expenses.findIndex(x => x.shopId === ctx.shop.id && x.id === params.id); need(i >= 0, 'Expense not found', 404); const [x] = db.expenses.splice(i, 1); log(ctx, `Deleted expense ${x.category}`); return {}; });
@@ -919,10 +919,43 @@ route('POST', '/api/records/:id/void', 'records', ({ ctx, b, params }) => {
   log(ctx, `Voided ${t.no}: ${t.voidReason}`);
   return {};
 });
-route('GET', '/api/backup', 'records', ({ ctx }) => ({
-  shop: publicShop(ctx.shop), users: mine(db.users, ctx).map(publicUser),
-  products: mine(db.products, ctx), txns: mine(db.txns, ctx), log: mine(db.log, ctx)
-}));
+/* growth operations: purchasing, returns, delivery, approvals and loyalty */
+route('GET', '/api/purchase-orders', 'lead', ({ ctx }) => mine(db.purchaseOrders, ctx).slice().reverse());
+route('POST', '/api/purchase-orders', 'lead', ({ ctx, b }) => { const supplier = text(b.supplier, 100), items = Array.isArray(b.items) ? b.items : []; need(supplier && items.length, 'Supplier and at least one item are required'); const rows = items.map(x => { const p = mine(db.products, ctx).find(p => p.id === text(x.productId, 60) && !p.archived); const qty = Number(x.qty); need(p && Number.isInteger(qty) && qty > 0, 'Choose valid products and quantities'); return { productId: p.id, product: p.name, qty, received: 0, cost: x.cost === '' ? null : money(x.cost, 'Item cost') }; }); const po = { id: id(), shopId: ctx.shop.id, no: `PO-${String((ctx.shop.counters.purchaseOrder = (ctx.shop.counters.purchaseOrder || 0) + 1)).padStart(5, '0')}`, supplier, items: rows, status: 'ordered', note: text(b.note, 300), at: Date.now(), by: ctx.user.name }; db.purchaseOrders.push(po); log(ctx, `Created purchase order ${po.no}`); return po; });
+route('POST', '/api/purchase-orders/:id/receive', 'lead', ({ ctx, params, b }) => { const po = mine(db.purchaseOrders, ctx).find(x => x.id === params.id); need(po && po.status !== 'received', 'Purchase order not found or already received', 404); po.items.forEach(i => { const qty = Number((b.received || {})[i.productId] || 0); need(Number.isInteger(qty) && qty >= 0 && qty <= i.qty - i.received, 'Received quantity is invalid'); if (qty) { const p = mine(db.products, ctx).find(x => x.id === i.productId); if (p && p.stock !== null) { p.stock += qty; movement(ctx, p, qty, `Purchase order ${po.no}`, po.no); } if (p && i.cost !== null) p.costPrice = i.cost; i.received += qty; } }); po.status = po.items.every(i => i.received >= i.qty) ? 'received' : 'part-received'; po.receivedAt = Date.now(); log(ctx, `Received stock for ${po.no}`); return po; });
+route('GET', '/api/returns', 'lead', ({ ctx }) => mine(db.returns, ctx).slice().reverse());
+route('POST', '/api/returns', 'lead', ({ ctx, b }) => { const sale = mine(db.txns, ctx).find(t => t.id === text(b.saleId, 60) && t.type === 'sale' && t.status === 'completed'); need(sale, 'Choose a completed sale'); const items = Array.isArray(b.items) ? b.items : []; need(items.length, 'Choose at least one item'); const earlier = mine(db.returns, ctx).filter(x => x.saleId === sale.id); const returned = items.map(x => { const line = sale.items.find(i => i.productId === text(x.productId, 60)); const qty = Number(x.qty); const alreadyReturned = earlier.reduce((n, entry) => n + (entry.items || []).filter(i => i.productId === (line && line.productId)).reduce((sum, i) => sum + i.qty, 0), 0); need(line && Number.isInteger(qty) && qty > 0 && qty <= line.qty - alreadyReturned, 'Return quantity exceeds the quantity sold'); const p = mine(db.products, ctx).find(p => p.id === line.productId); if (p && p.stock !== null) { p.stock += qty; movement(ctx, p, qty, `Return from ${sale.no}`, sale.no); } return { productId: line.productId, product: line.name, qty, refund: line.price * qty }; }); const entry = { id: id(), shopId: ctx.shop.id, no: `RET-${String((ctx.shop.counters.return = (ctx.shop.counters.return || 0) + 1)).padStart(5, '0')}`, saleNo: sale.no, saleId: sale.id, items: returned, reason: text(b.reason, 300), at: Date.now(), by: ctx.user.name }; db.returns.push(entry); log(ctx, `Recorded return ${entry.no} from ${sale.no}`); return entry; });
+route('GET', '/api/deliveries', 'any', ({ ctx }) => mine(db.deliveries, ctx).filter(x => ctx.user.role !== 'worker' || x.byId === ctx.user.id).slice().reverse());
+route('POST', '/api/deliveries', 'lead', ({ ctx, b }) => { const customer = text(b.customer, 80), phone = text(b.phone, 40), address = text(b.address, 240), item = text(b.item, 160); need(customer && phone && address && item, 'Customer, phone, address and item are required'); const entry = { id: id(), shopId: ctx.shop.id, no: `DLV-${String((ctx.shop.counters.delivery = (ctx.shop.counters.delivery || 0) + 1)).padStart(5, '0')}`, customer, phone, address, item, fee: money(b.fee || 0, 'Delivery fee'), status: 'new', note: text(b.note, 300), at: Date.now(), by: ctx.user.name, byId: ctx.user.id }; db.deliveries.push(entry); log(ctx, `Created delivery ${entry.no}`); return entry; });
+route('POST', '/api/deliveries/:id/status', 'lead', ({ ctx, params, b }) => { const entry = mine(db.deliveries, ctx).find(x => x.id === params.id); need(entry, 'Delivery not found', 404); need(['new', 'out-for-delivery', 'delivered', 'cancelled'].includes(b.status), 'Invalid delivery status'); entry.status = b.status; entry.updatedAt = Date.now(); entry.updatedBy = ctx.user.name; log(ctx, `Updated ${entry.no} to ${entry.status}`); return entry; });
+route('GET', '/api/approvals', 'any', ({ ctx }) => mine(db.approvals, ctx).filter(x => ctx.user.role === 'boss' || x.byId === ctx.user.id).slice().reverse());
+route('POST', '/api/approvals', 'lead', ({ ctx, b }) => { const type = text(b.type, 60), reason = text(b.reason, 400); need(type && reason, 'Approval type and reason are required'); const entry = { id: id(), shopId: ctx.shop.id, type, reason, amount: b.amount === '' || b.amount === undefined ? null : money(b.amount, 'Amount'), status: 'pending', at: Date.now(), by: ctx.user.name, byId: ctx.user.id }; db.approvals.push(entry); log(ctx, `Requested boss approval: ${type}`); return entry; });
+route('POST', '/api/approvals/:id/decide', 'boss', ({ ctx, params, b }) => { const entry = mine(db.approvals, ctx).find(x => x.id === params.id && x.status === 'pending'); need(entry, 'Pending approval not found', 404); need(['approved', 'declined'].includes(b.status), 'Choose approve or decline'); entry.status = b.status; entry.decisionNote = text(b.note, 300); entry.decidedAt = Date.now(); entry.decidedBy = ctx.user.name; log(ctx, `${b.status} approval ${entry.type}`); return entry; });
+route('GET', '/api/customers/:id/statement', 'lead', ({ ctx, params }) => { const customer = mine(db.customers, ctx).find(x => x.id === params.id && !x.archived); need(customer, 'Customer not found', 404); const sales = mine(db.txns, ctx).filter(t => t.type === 'sale' && t.status === 'completed' && t.customerId === customer.id); const credits = mine(db.credits, ctx).filter(c => c.customer.toLowerCase() === customer.name.toLowerCase()); return { customer, sales, credits, totalSales: sales.reduce((n, x) => n + x.total, 0), outstanding: credits.filter(c => c.status === 'open').reduce((n, x) => n + Math.max(0, x.amount - (x.paidAmount || 0)), 0) }; });
+route('POST', '/api/customers/:id/loyalty', 'lead', ({ ctx, params, b }) => { const customer = mine(db.customers, ctx).find(x => x.id === params.id && !x.archived); need(customer, 'Customer not found', 404); const points = Number(b.points); need(Number.isInteger(points) && points !== 0 && Math.abs(points) <= 100000, 'Points must be a whole number'); customer.loyaltyPoints = Math.max(0, (customer.loyaltyPoints || 0) + points); log(ctx, `Changed loyalty points for ${customer.name} by ${points}`); return { loyaltyPoints: customer.loyaltyPoints }; });
+route('GET', '/api/business-alerts', 'any', ({ ctx }) => ({ lowStock: mine(db.products, ctx).filter(p => !p.archived && p.stock !== null && p.stock <= (Number.isInteger(p.minStock) ? p.minStock : 5)).map(p => ({ name: p.name, stock: p.stock })), openApprovals: mine(db.approvals, ctx).filter(a => a.status === 'pending').length, missingClockOut: mine(db.attendance, ctx).filter(a => !a.clockOut && a.day < businessDay(ctx.shop)).map(a => a.user) }));
+route('GET', '/api/staff-performance', 'boss', ({ ctx }) => mine(db.users, ctx).filter(u => u.role !== 'boss').map(u => { const sales = mine(db.txns, ctx).filter(t => t.type === 'sale' && t.status === 'completed' && t.byId === u.id); const attendance = mine(db.attendance, ctx).filter(a => a.userId === u.id); return { name: u.name, role: u.role, sales: sales.length, total: sales.reduce((n, t) => n + t.total, 0), shifts: attendance.length, openShifts: attendance.filter(a => !a.clockOut).length }; }));
+const backupCollections = ['products', 'txns', 'log', 'customers', 'inventory', 'agreements', 'credits', 'expenses', 'suppliers', 'cashCounts', 'attendance', 'losses', 'notices', 'messages', 'purchaseOrders', 'returns', 'deliveries', 'approvals'];
+route('GET', '/api/backup', 'records', ({ ctx }) => {
+  const out = { format: 'mat-records-backup-v1', exportedAt: new Date().toISOString(), shop: publicShop(ctx.shop), users: mine(db.users, ctx).map(publicUser) };
+  backupCollections.forEach(key => out[key] = mine(db[key], ctx));
+  return out;
+});
+route('POST', '/api/backup/restore', 'records', ({ ctx, b }) => {
+  need(text(b.confirm, 40) === ctx.shop.code, 'Enter the exact shop registration code to restore a backup');
+  const source = b.backup;
+  need(source && source.format === 'mat-records-backup-v1' && source.shop && typeof source.shop === 'object', 'Choose a valid MAT Records backup file');
+  need(source.shop.code === ctx.shop.code, 'This backup belongs to a different shop');
+  backupCollections.forEach(key => {
+    if (source[key] === undefined) return;
+    need(Array.isArray(source[key]), `Backup ${key} data is invalid`);
+  });
+  backupCollections.forEach(key => {
+    if (Array.isArray(source[key])) db[key] = db[key].filter(x => x.shopId !== ctx.shop.id).concat(source[key].filter(x => x && typeof x === 'object').map(x => ({ ...x, shopId: ctx.shop.id })));
+  });
+  log(ctx, `Restored business data from backup exported ${text(source.exportedAt, 80) || 'at an unknown time'}`);
+  return { restored: true };
+});
 
 /* boss only: staff and settings */
 route('GET', '/api/staff', 'boss', ({ ctx }) => mine(db.users, ctx).filter(u => u.role !== 'boss').map(publicUser));
