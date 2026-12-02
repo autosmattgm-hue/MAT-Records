@@ -5,7 +5,7 @@ const store = {
   get(k) { try { return localStorage.getItem(k); } catch { return null; } },
   set(k, v) { try { localStorage.setItem(k, v); } catch {} }
 };
-let me = null, products = [], tab = 'dashboard', cart = new Map(), search = '', installEvent = null, stopCamera = null, snoozed = '', recRange = null, offlineScope = '', offlineUnlocked = false, lastCreditAlert = 0, creditAlarmTimer = null;
+let me = null, products = [], tab = 'dashboard', cart = new Map(), search = '', installEvent = null, stopCamera = null, snoozed = '', recRange = null, offlineScope = '', offlineUnlocked = false, lastCreditAlert = 0, creditAlarmTimer = null, mailAlarmTimer = null, lastMailAlert = '', autoRefreshing = false;
 let pendingScan = new URLSearchParams(location.search).get('p');
 const money = c => esc(Docs.fmt(me.shop, c));
 const boss = () => me.user.role === 'boss';
@@ -76,7 +76,7 @@ async function syncOfflineChanges() {
 }
 async function prepareOfflineData() {
   if (!navigator.onLine || !me || !offlineScope) return;
-  const urls = ['/api/dashboard', '/api/products', '/api/open', '/api/documents?type=sale', '/api/documents?type=invoice', '/api/credits', '/api/attendance', '/api/notices'];
+  const urls = ['/api/dashboard', '/api/products', '/api/open', '/api/documents?type=sale', '/api/documents?type=invoice', '/api/credits', '/api/attendance', '/api/notices', '/api/mailbox'];
   if (lead()) urls.push('/api/customers', '/api/inventory', '/api/agreements', '/api/expenses', '/api/suppliers', '/api/losses');
   if (boss()) urls.push('/api/staff', '/api/cash-counts');
   const downloaded = await Promise.allSettled(urls.map(url => api(url)));
@@ -240,7 +240,7 @@ async function boot() {
   const downloaded = await prepareOfflineData();
   closeModal(); shell(); await go('dashboard');
   if (pendingScan) { const code = pendingScan; pendingScan = null; history.replaceState(null, '', '/'); found(code); }
-  else { checkDayEnd(); checkCreditAlerts(); }
+  else { checkDayEnd(); checkCreditAlerts(); checkMailbox(); }
   if (navigator.onLine && downloaded) toast('Offline data is ready on this device.');
 }
 function shell() {
@@ -250,7 +250,7 @@ function shell() {
   $('#app').innerHTML = `<header><div class="inner"><div class="row between">
       <div class="brand"><img src="/icon-192.png" alt=""><div><div>MAT Records</div><div class="small muted">${esc(me.shop.name)} · ${esc(me.user.name)} <span class="badge">${esc(me.user.role)}</span></div></div></div>
       <div class="row"><span class="badge" id="offline-sync" hidden></span><button id="syncnow" title="Download permitted data and send saved offline changes">Sync</button>${themeSelect()}<button id="logout">Sign out</button></div></div>
-    <nav>${tabs.map(([k, n]) => `<button data-tab="${k}">${n}</button>`).join('')}${!me.shop.locked || boss() ? `${lead() ? '<button data-tab="expenses">Expenses</button><button data-tab="suppliers">Suppliers</button><button data-tab="losses">Loss &amp; damage</button>' : ''}<button data-tab="attendance">Attendance</button><button data-tab="cash">Cash count</button><button data-tab="notices">Team notices</button>${boss() ? '<button data-tab="profit">Profit</button>' : ''}` : ''}</nav></div></header><main></main><div id="cartbar"></div>`;
+    <nav>${tabs.map(([k, n]) => `<button data-tab="${k}">${n}</button>`).join('')}${!me.shop.locked || boss() ? `${lead() ? '<button data-tab="expenses">Expenses</button><button data-tab="suppliers">Suppliers</button><button data-tab="losses">Loss &amp; damage</button>' : ''}<button data-tab="attendance">Attendance</button><button data-tab="cash">Cash count</button><button data-tab="mailbox">Mailbox</button>${boss() ? '<button data-tab="profit">Profit</button>' : ''}` : ''}</nav></div></header><main></main><div id="cartbar"></div>`;
   on('[data-tab]', el => go(el.dataset.tab));
   on('#logout', async () => { await api('/api/logout', 'POST', {}); me = null; cart.clear(); showAuth('login'); });
   on('#syncnow', async () => { await syncOfflineChanges(); await prepareOfflineData(); toast('This device has been synchronized for offline work.'); });
@@ -262,7 +262,19 @@ async function go(name) {
   document.querySelectorAll('[data-tab]').forEach(b => b.classList.toggle('on', b.dataset.tab === name));
   $('main').innerHTML = '<p class="muted">Loading…</p>';
   $('#cartbar').innerHTML = '';
-  await ({ dashboard: viewDashboard, sell: viewSell, open: viewOpen, receipts: () => viewDocuments('sale'), products: viewProducts, customers: viewCustomers, expenses: viewExpenses, suppliers: viewSuppliers, losses: viewLosses, attendance: viewAttendance, cash: viewCash, profit: viewProfit, notices: viewNotices, records: viewRecords, staff: viewStaff, settings: viewSettings, credit: viewCredit, agreements: viewAgreements, account: viewAccount })[name]();
+  await ({ dashboard: viewDashboard, sell: viewSell, open: viewOpen, receipts: () => viewDocuments('sale'), products: viewProducts, customers: viewCustomers, expenses: viewExpenses, suppliers: viewSuppliers, losses: viewLosses, attendance: viewAttendance, cash: viewCash, profit: viewProfit, mailbox: viewMailbox, notices: viewNotices, records: viewRecords, staff: viewStaff, settings: viewSettings, credit: viewCredit, agreements: viewAgreements, account: viewAccount })[name]();
+}
+async function refreshActiveView() {
+  // Never replace a sale/cart, a protected report, an open dialog, or a form
+  // someone is actively typing in. All other record screens refresh quietly.
+  if (autoRefreshing || !me || !navigator.onLine || document.hidden || modalOpen() || ['sell', 'open', 'records', 'account', 'settings', 'staff'].includes(tab)) return;
+  const active = document.activeElement;
+  if (active && active.matches('input, textarea, select, [contenteditable="true"]')) return;
+  autoRefreshing = true;
+  const y = window.scrollY;
+  try { me = await api('/api/me'); await go(tab); window.scrollTo(0, y); }
+  catch {}
+  finally { autoRefreshing = false; }
 }
 
 /* ---------- role-aware operational dashboard ---------- */
@@ -654,7 +666,36 @@ async function viewLosses() {
   on('#newloss', () => { const options = productList.filter(p => p.stock === null || p.stock > 0).map(p => `<option value="${p.id}">${esc(p.name)}${p.stock === null ? '' : ` (${p.stock} left)`}</option>`).join(''); const m = modal('Record loss or damage', `<form><label>Product<select name="productId" required><option value="">Choose product</option>${options}</select></label><div class="two">${field('Quantity', 'qty', 'type="number" min="1" step="1" required')}${field('Reason', 'reason', 'required placeholder="Damaged, expired, missing…"')}</div><label>Note <span class="muted">(optional)</span><textarea name="note" maxlength="300" rows="3"></textarea></label><button class="primary" type="submit">Adjust stock</button></form>`); onSubmit(m.querySelector('form'), async v => { await api('/api/losses', 'POST', v); closeModal(); await go('losses'); toast('Loss saved and stock adjusted'); }); });
 }
 async function viewProfit() {
-  const today = me.today; const render = async (from = today, to = today) => { const d = await api(`/api/profit?from=${encodeURIComponent(from)}&to=${encodeURIComponent(to)}`); $('main').innerHTML = `<div class="row between"><div><h1>Profit</h1><p class="muted">A boss-only estimate from completed sales, product costs, and recorded expenses.</p></div></div><form id="profit-range" class="row" style="margin:1rem 0">${field('From', 'from', `type="date" value="${esc(d.from)}"`)}${field('To', 'to', `type="date" value="${esc(d.to)}"`)}<button class="primary" type="submit">View</button></form><div class="stats">${stat('Revenue', money(d.revenue), `${d.itemCount} sale lines`)}${stat('Product cost', money(d.costs), d.costCoverage ? 'From saved product costs' : 'Add product costs for accuracy')}${stat('Expenses', money(d.expenses), 'Recorded in Expenses')}${stat('Net profit', money(d.netProfit), 'Revenue less product costs and expenses')}</div><div class="card"><p class="small muted">This is an operational estimate. Add a cost price to each product and record every expense for an accurate result. Tax, unpaid invoices, credit collections, and owner withdrawals are not treated as profit.</p></div>`; onSubmit($('#profit-range'), v => render(v.from, v.to)); }; await render();
+  const today = me.today; const render = async (from = today, to = today) => { const d = await api(`/api/profit?from=${encodeURIComponent(from)}&to=${encodeURIComponent(to)}`); const quality = d.complete ? 'Complete cost data for this period.' : `${d.missingCostLines} sale line${d.missingCostLines === 1 ? '' : 's'} have no cost price, so this is not final profit.`; $('main').innerHTML = `<div class="row between"><div><h1>Profit</h1><p class="muted">Boss-only financial report from completed sales, sale-time costs, and recorded expenses.</p></div></div><form id="profit-range" class="row" style="margin:1rem 0">${field('From', 'from', `type="date" value="${esc(d.from)}"`)}${field('To', 'to', `type="date" value="${esc(d.to)}"`)}<button class="primary" type="submit">View</button></form><div class="stats">${stat('Sales before tax', money(d.netSales), `${d.itemCount} sale lines`)}${stat('Tax collected', money(d.tax), 'Not counted as profit')}${stat('Product cost', money(d.costs), `${d.costedLines} line${d.costedLines === 1 ? '' : 's'} costed`)}${stat('Expenses', money(d.expenses), 'Recorded business expenses')}${stat(d.complete ? 'Net profit' : 'Partial net estimate', money(d.netProfit), quality)}</div><div class="card"><p class="small muted">Cost prices are saved on each new sale, so later product edits do not change future reports. Older sales without a saved cost use the current product cost only when available. Add a positive cost price to every product and record all expenses to complete this report. Unpaid invoices, credit collections, owner withdrawals, and tax are not treated as profit.</p></div>`; onSubmit($('#profit-range'), v => render(v.from, v.to)); }; await render();
+}
+function mailboxTone() {
+  try { const audio = new (window.AudioContext || window.webkitAudioContext)(), oscillator = audio.createOscillator(), gain = audio.createGain(); oscillator.frequency.setValueAtTime(880, audio.currentTime); oscillator.frequency.setValueAtTime(660, audio.currentTime + .2); gain.gain.setValueAtTime(.12, audio.currentTime); gain.gain.exponentialRampToValueAtTime(.001, audio.currentTime + .55); oscillator.connect(gain).connect(audio.destination); oscillator.start(); oscillator.stop(audio.currentTime + .56); } catch {}
+}
+function stopMailboxAlarm() { if (mailAlarmTimer) clearInterval(mailAlarmTimer); mailAlarmTimer = null; document.querySelector('#mail-alert')?.remove(); }
+async function openMailboxMessage(message) {
+  stopMailboxAlarm();
+  if (message.unread) await api(`/api/mailbox/${message.id}/read`, 'POST', {});
+  const target = message.recipientName ? `Direct message to ${message.recipientName}` : message.target === 'all' ? 'Announcement to everyone' : `Announcement to ${message.target}s`;
+  modal(message.subject, `<p class="small muted">${esc(target)} · From ${esc(message.by)} · ${new Date(message.at).toLocaleString()}</p><div class="card" style="white-space:pre-wrap">${esc(message.message)}</div>`);
+}
+function showMailboxAlarm(messages) {
+  if (document.querySelector('#mail-alert') || modalOpen()) return;
+  const first = messages[0]; const alarm = document.createElement('section'); alarm.id = 'mail-alert'; alarm.setAttribute('role', 'alertdialog'); alarm.setAttribute('aria-modal', 'true');
+  alarm.style.cssText = 'position:fixed;inset:0;z-index:10000;display:grid;place-items:center;padding:1.2rem;background:rgba(9,25,55,.96);color:#fff;text-align:center';
+  alarm.innerHTML = `<div style="max-width:540px"><p style="font-size:3rem;margin:0">✉</p><h1>New mailbox message</h1><p>You have ${messages.length} unread message${messages.length === 1 ? '' : 's'}.</p><div style="padding:1rem;background:#fff;color:#111;border-radius:12px;text-align:left"><b>${esc(first.subject)}</b><p>${esc(first.by)} sent you a ${first.recipientName ? 'direct message' : 'business announcement'}.</p></div><div style="margin-top:1rem"><button class="primary" id="open-mail-alert">Open mailbox</button></div></div>`;
+  document.body.appendChild(alarm); mailboxTone(); mailAlarmTimer = setInterval(mailboxTone, 2600);
+  $('#open-mail-alert').onclick = async () => { stopMailboxAlarm(); await go('mailbox'); };
+}
+async function checkMailbox() {
+  if (!me || !navigator.onLine || document.hidden || modalOpen()) return;
+  try { const unread = await api('/api/mailbox?unread=1'); const key = unread.map(x => x.id).join(','); if (key && key !== lastMailAlert) { lastMailAlert = key; showMailboxAlarm(unread); } if (!key) lastMailAlert = ''; } catch {}
+}
+async function viewMailbox() {
+  const rows = await api('/api/mailbox'); const staff = boss() ? await api('/api/staff') : [];
+  $('main').innerHTML = `<div class="row between"><div><h1>Mailbox</h1><p class="muted">${boss() ? 'Send a direct message to one person or an announcement to a team.' : 'Read business messages and announcements.'}</p></div>${boss() ? '<button class="primary" id="composemail">Compose message</button>' : ''}</div><div style="margin-top:1rem">${rows.map(x => `<div class="card"><div class="row between"><div><b>${x.unread ? '● ' : ''}${esc(x.subject)}</b><div class="small muted">${esc(x.by)} · ${new Date(x.at).toLocaleString()} · ${esc(x.recipientName ? `Direct: ${x.recipientName}` : x.target === 'all' ? 'Announcement: everyone' : `Announcement: ${x.target}s`)}</div><div>${esc(x.message).slice(0, 180)}${x.message.length > 180 ? '…' : ''}</div></div><div class="row"><button data-open-mail="${x.id}">${x.unread ? 'Read' : 'Open'}</button>${boss() ? `<button class="danger" data-delete-mail="${x.id}">Delete</button>` : ''}</div></div></div>`).join('') || '<div class="card"><p class="muted">Your mailbox is empty.</p></div>'}</div>`;
+  on('[data-open-mail]', el => openMailboxMessage(rows.find(x => x.id === el.dataset.openMail)));
+  on('[data-delete-mail]', el => { if (confirm('Delete this message for the whole business?')) run(async () => { await api(`/api/mailbox/${el.dataset.deleteMail}`, 'DELETE', {}); await go('mailbox'); }); });
+  on('#composemail', () => { const recipients = staff.map(x => `<option value="${x.id}">${esc(x.name)} (${esc(x.role)})</option>`).join(''); const m = modal('Compose message', `<form><label>Delivery<select name="delivery" id="mail-delivery"><option value="announcement">Announcement</option><option value="direct">Direct message to one staff member</option></select></label><label id="announcement-target">Announcement audience<select name="target"><option value="all">Everyone</option><option value="manager">Managers</option><option value="worker">Workers</option></select></label><label id="direct-recipient" hidden>Staff member<select name="recipientId"><option value="">Choose staff member</option>${recipients}</select></label>${field('Subject', 'subject', 'required maxlength="120"')}<label>Message<textarea name="message" required maxlength="1200" rows="6"></textarea></label><button class="primary" type="submit">Send message</button></form>`); const delivery = m.querySelector('#mail-delivery'); delivery.onchange = () => { m.querySelector('#announcement-target').hidden = delivery.value === 'direct'; m.querySelector('#direct-recipient').hidden = delivery.value !== 'direct'; }; onSubmit(m.querySelector('form'), async v => { if (v.delivery === 'direct') v.target = ''; else v.recipientId = ''; await api('/api/mailbox', 'POST', v); closeModal(); await go('mailbox'); toast('Message sent'); }); });
 }
 async function viewNotices() {
   const rows = await api('/api/notices'); $('main').innerHTML = `<div class="row between"><div><h1>Team notices</h1><p class="muted">${boss() ? 'Send operational messages to everyone, managers, or workers.' : 'Messages from your business owner.'}</p></div>${boss() ? '<button class="primary" id="newnotice">Send notice</button>' : ''}</div><div style="margin-top:1rem">${rows.map(x => `<div class="card"><div class="row between"><div><b>${esc(x.target === 'all' ? 'Everyone' : x.target)}</b><div>${esc(x.message)}</div><div class="small muted">From ${esc(x.by)} · ${new Date(x.at).toLocaleString()}</div></div>${boss() ? `<button class="danger" data-delete-notice="${x.id}">Delete</button>` : ''}</div></div>`).join('') || '<div class="card"><p class="muted">No team notices yet.</p></div>'}</div>`; on('#newnotice', () => { const m = modal('Send team notice', `<form><label>Send to<select name="target"><option value="all">Everyone</option><option value="manager">Managers</option><option value="worker">Workers</option></select></label><label>Message<textarea name="message" required maxlength="800" rows="5"></textarea></label><button class="primary" type="submit">Send notice</button></form>`); onSubmit(m.querySelector('form'), async v => { await api('/api/notices', 'POST', v); closeModal(); await go('notices'); toast('Team notice sent'); }); }); on('[data-delete-notice]', el => { if (confirm('Delete this notice?')) run(async () => { await api(`/api/notices/${el.dataset.deleteNotice}`, 'DELETE', {}); await go('notices'); }); });
@@ -779,11 +820,12 @@ async function checkCreditAlerts() {
 }
 setInterval(async () => {
   if (!me || modalOpen() || document.hidden) return;
-  try { me = await api('/api/me'); await checkDayEnd(); await checkCreditAlerts(); } catch {}
-}, 30000);
+  try { me = await api('/api/me'); await checkDayEnd(); await checkCreditAlerts(); await checkMailbox(); await refreshActiveView(); } catch {}
+}, 15000);
 document.addEventListener('visibilitychange', () => {
-  if (!document.hidden && me && !modalOpen()) run(async () => { me = await api('/api/me'); await checkDayEnd(); await checkCreditAlerts(); });
+  if (!document.hidden && me && !modalOpen()) run(async () => { me = await api('/api/me'); await checkDayEnd(); await checkCreditAlerts(); await checkMailbox(); await refreshActiveView(); });
 });
+window.addEventListener('online', () => run(async () => { connectionStatus(); await syncOfflineChanges(); await prepareOfflineData(); await refreshActiveView(); toast('Back online. Records are synchronizing automatically.'); }));
 
 async function viewRecords() {
   me = await api('/api/me');

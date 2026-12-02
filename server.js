@@ -31,7 +31,7 @@ fs.mkdirSync(PHOTOS, { recursive: true });
 fs.mkdirSync(path.join(DATA, 'backups'), { recursive: true });
 
 /* ---------- storage ---------- */
-const emptyDb = () => ({ shops: [], users: [], sessions: {}, products: [], txns: [], log: [], customers: [], inventory: [], agreements: [], credits: [], expenses: [], suppliers: [], cashCounts: [], attendance: [], losses: [], notices: [] });
+const emptyDb = () => ({ shops: [], users: [], sessions: {}, products: [], txns: [], log: [], customers: [], inventory: [], agreements: [], credits: [], expenses: [], suppliers: [], cashCounts: [], attendance: [], losses: [], notices: [], messages: [] });
 // Vercel environment variables are strings.  Accept either the three
 // individual service-account fields, or one complete service-account JSON
 // value. The latter is easier to paste safely in the Vercel dashboard and
@@ -73,7 +73,7 @@ if (!firestoreEnabled && fs.existsSync(DB_FILE)) db = JSON.parse(fs.readFileSync
 // Forward-compatible migration for stores created before inventory and customer
 // records were introduced. Existing records are preserved exactly as they are.
 function normalizeDb() {
-  for (const key of ['shops', 'users', 'products', 'txns', 'log', 'customers', 'inventory', 'agreements', 'credits', 'expenses', 'suppliers', 'cashCounts', 'attendance', 'losses', 'notices']) {
+  for (const key of ['shops', 'users', 'products', 'txns', 'log', 'customers', 'inventory', 'agreements', 'credits', 'expenses', 'suppliers', 'cashCounts', 'attendance', 'losses', 'notices', 'messages']) {
     if (!Array.isArray(db[key])) db[key] = [];
   }
   if (!db.sessions || typeof db.sessions !== 'object' || Array.isArray(db.sessions)) db.sessions = {};
@@ -268,7 +268,7 @@ function buildItems(ctx, items, type) {
       const name = text(i.name, 100);
       need(name, 'Enter a name for each custom item');
       need(i.price !== undefined && i.price !== null && i.price !== '', 'Enter a price for each custom item');
-      return { productId: '', code: '', name, price: money(i.price, 'Custom item price'), cataloguePrice: null, priceOverridden: false, customItem: true, qty };
+      return { productId: '', code: '', name, price: money(i.price, 'Custom item price'), cataloguePrice: null, costPrice: null, priceOverridden: false, customItem: true, qty };
     }
     const p = mine(db.products, ctx).find(x => x.id === i.productId && !x.archived);
     need(p, 'A product in the cart no longer exists');
@@ -278,7 +278,7 @@ function buildItems(ctx, items, type) {
     const price = hasOverride ? money(i.price, 'Line price') : p.price;
     // Preserve the exact authorized price on the document, even if the
     // catalogue price changes later. An override never changes the catalogue.
-    return { productId: p.id, code: p.code, name: p.name, price, cataloguePrice: p.price, priceOverridden: hasOverride && price !== p.price, qty };
+    return { productId: p.id, code: p.code, name: p.name, price, cataloguePrice: p.price, costPrice: Number.isInteger(p.costPrice) && p.costPrice > 0 ? p.costPrice : null, priceOverridden: hasOverride && price !== p.price, qty };
   });
 }
 function takeStock(ctx, items, reason = 'Sale completed', reference = '') {
@@ -721,7 +721,37 @@ route('POST', '/api/losses', 'lead', ({ ctx, b }) => { const p = mine(db.product
 route('GET', '/api/notices', 'any', ({ ctx }) => mine(db.notices, ctx).filter(x => !x.archived && (!x.target || x.target === 'all' || x.target === ctx.user.role)).slice().sort((a, b) => b.at - a.at));
 route('POST', '/api/notices', 'boss', ({ ctx, b }) => { const message = text(b.message, 800); need(message, 'Write a message for the team'); const target = ['all', 'manager', 'worker'].includes(b.target) ? b.target : 'all'; const entry = { id: id(), shopId: ctx.shop.id, message, target, at: Date.now(), by: ctx.user.name }; db.notices.push(entry); log(ctx, `Sent a ${target} team notice`); return entry; });
 route('DELETE', '/api/notices/:id', 'boss', ({ ctx, params }) => { const entry = mine(db.notices, ctx).find(x => x.id === params.id && !x.archived); need(entry, 'Notice not found', 404); entry.archived = true; log(ctx, 'Deleted a team notice'); return {}; });
-route('GET', '/api/profit', 'boss', ({ ctx, query }) => { const from = /^\d{4}-\d\d-\d\d$/.test(query.get('from') || '') ? query.get('from') : businessDay(ctx.shop); const to = /^\d{4}-\d\d-\d\d$/.test(query.get('to') || '') ? query.get('to') : from; need(from <= to, 'Start date must be before end date'); const sales = mine(db.txns, ctx).filter(t => t.type === 'sale' && t.status === 'completed' && t.day >= from && t.day <= to); const revenue = sales.reduce((n, t) => n + t.total, 0); const costs = sales.reduce((n, t) => n + t.items.reduce((sum, item) => { const p = mine(db.products, ctx).find(x => x.id === item.productId); return sum + (p && Number.isInteger(p.costPrice) ? p.costPrice * item.qty : 0); }, 0), 0); const expenses = mine(db.expenses, ctx).filter(x => x.day >= from && x.day <= to).reduce((n, x) => n + x.amount, 0); return { from, to, revenue, costs, expenses, grossProfit: revenue - costs, netProfit: revenue - costs - expenses, costCoverage: sales.flatMap(t => t.items).filter(i => { const p = mine(db.products, ctx).find(x => x.id === i.productId); return p && Number.isInteger(p.costPrice); }).length, itemCount: sales.flatMap(t => t.items).length }; });
+function visibleMessage(ctx, message) {
+  return message.byId === ctx.user.id || message.recipientId === ctx.user.id || message.target === 'all' || message.target === ctx.user.role;
+}
+function mailboxItem(ctx, message) {
+  return { ...message, unread: !message.readBy || !message.readBy[ctx.user.id] };
+}
+route('GET', '/api/mailbox', 'any', ({ ctx, query }) => {
+  const unreadOnly = query.get('unread') === '1';
+  return mine(db.messages, ctx).filter(m => !m.archived && visibleMessage(ctx, m)).map(m => mailboxItem(ctx, m)).filter(m => !unreadOnly || m.unread).sort((a, b) => b.at - a.at);
+});
+route('POST', '/api/mailbox', 'boss', ({ ctx, b }) => {
+  const message = text(b.message, 1200), subject = text(b.subject, 120); need(subject && message, 'Enter a subject and message');
+  const target = ['all', 'manager', 'worker'].includes(b.target) ? b.target : '';
+  const recipientId = text(b.recipientId, 60); const recipient = recipientId && mine(db.users, ctx).find(u => u.id === recipientId && u.active && u.role !== 'boss');
+  need(recipient || target, 'Choose a staff member or send an announcement');
+  const entry = { id: id(), shopId: ctx.shop.id, subject, message, target: recipient ? '' : target, recipientId: recipient?.id || '', recipientName: recipient?.name || '', at: Date.now(), by: ctx.user.name, byId: ctx.user.id, readBy: { [ctx.user.id]: Date.now() } };
+  db.messages.push(entry); log(ctx, `Sent ${recipient ? `a direct message to ${recipient.name}` : `${target} announcement`}`); return mailboxItem(ctx, entry);
+});
+route('POST', '/api/mailbox/:id/read', 'any', ({ ctx, params }) => { const entry = mine(db.messages, ctx).find(m => m.id === params.id && !m.archived && visibleMessage(ctx, m)); need(entry, 'Message not found', 404); entry.readBy = entry.readBy || {}; entry.readBy[ctx.user.id] = Date.now(); return mailboxItem(ctx, entry); });
+route('DELETE', '/api/mailbox/:id', 'boss', ({ ctx, params }) => { const entry = mine(db.messages, ctx).find(m => m.id === params.id && !m.archived); need(entry, 'Message not found', 404); entry.archived = true; log(ctx, 'Deleted a mailbox message'); return {}; });
+route('GET', '/api/profit', 'boss', ({ ctx, query }) => {
+  const from = /^\d{4}-\d\d-\d\d$/.test(query.get('from') || '') ? query.get('from') : businessDay(ctx.shop); const to = /^\d{4}-\d\d-\d\d$/.test(query.get('to') || '') ? query.get('to') : from; need(from <= to, 'Start date must be before end date');
+  const sales = mine(db.txns, ctx).filter(t => t.type === 'sale' && t.status === 'completed' && t.day >= from && t.day <= to);
+  const lines = sales.flatMap(t => t.items.map(item => ({ item, product: mine(db.products, ctx).find(p => p.id === item.productId) })));
+  const grossSales = sales.reduce((n, t) => n + t.total, 0), tax = sales.reduce((n, t) => n + t.tax, 0);
+  const netSales = sales.reduce((n, t) => n + Math.max(0, (Number.isInteger(t.subtotal) ? t.subtotal : t.total) - (t.discount || 0)), 0);
+  const costed = lines.filter(x => Number.isInteger(x.item.costPrice) ? x.item.costPrice > 0 : x.product && Number.isInteger(x.product.costPrice) && x.product.costPrice > 0);
+  const costs = costed.reduce((n, x) => n + (Number.isInteger(x.item.costPrice) ? x.item.costPrice : x.product.costPrice) * x.item.qty, 0);
+  const missingCostLines = lines.length - costed.length; const expenses = mine(db.expenses, ctx).filter(x => x.day >= from && x.day <= to).reduce((n, x) => n + x.amount, 0);
+  return { from, to, grossSales, tax, netSales, costs, expenses, grossProfit: netSales - costs, netProfit: netSales - costs - expenses, costedLines: costed.length, missingCostLines, itemCount: lines.length, complete: missingCostLines === 0 };
+});
 
 /* selling */
 route('POST', '/api/txns', 'any', ({ ctx, b }) => {
