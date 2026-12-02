@@ -5,7 +5,7 @@ const store = {
   get(k) { try { return localStorage.getItem(k); } catch { return null; } },
   set(k, v) { try { localStorage.setItem(k, v); } catch {} }
 };
-let me = null, products = [], tab = 'dashboard', cart = new Map(), search = '', installEvent = null, stopCamera = null, snoozed = '', recRange = null, offlineScope = '', offlineUnlocked = false, lastCreditAlert = 0;
+let me = null, products = [], tab = 'dashboard', cart = new Map(), search = '', installEvent = null, stopCamera = null, snoozed = '', recRange = null, offlineScope = '', offlineUnlocked = false, lastCreditAlert = 0, creditAlarmTimer = null;
 let pendingScan = new URLSearchParams(location.search).get('p');
 const money = c => esc(Docs.fmt(me.shop, c));
 const boss = () => me.user.role === 'boss';
@@ -76,9 +76,9 @@ async function syncOfflineChanges() {
 }
 async function prepareOfflineData() {
   if (!navigator.onLine || !me || !offlineScope) return;
-  const urls = ['/api/dashboard', '/api/products', '/api/open', '/api/documents?type=sale', '/api/documents?type=invoice', '/api/credits'];
-  if (lead()) urls.push('/api/customers', '/api/inventory', '/api/agreements');
-  if (boss()) urls.push('/api/staff');
+  const urls = ['/api/dashboard', '/api/products', '/api/open', '/api/documents?type=sale', '/api/documents?type=invoice', '/api/credits', '/api/attendance', '/api/notices'];
+  if (lead()) urls.push('/api/customers', '/api/inventory', '/api/agreements', '/api/expenses', '/api/suppliers', '/api/losses');
+  if (boss()) urls.push('/api/staff', '/api/cash-counts');
   const downloaded = await Promise.allSettled(urls.map(url => api(url)));
   return downloaded.filter(x => x.status === 'fulfilled').length;
 }
@@ -250,7 +250,7 @@ function shell() {
   $('#app').innerHTML = `<header><div class="inner"><div class="row between">
       <div class="brand"><img src="/icon-192.png" alt=""><div><div>MAT Records</div><div class="small muted">${esc(me.shop.name)} · ${esc(me.user.name)} <span class="badge">${esc(me.user.role)}</span></div></div></div>
       <div class="row"><span class="badge" id="offline-sync" hidden></span><button id="syncnow" title="Download permitted data and send saved offline changes">Sync</button>${themeSelect()}<button id="logout">Sign out</button></div></div>
-    <nav>${tabs.map(([k, n]) => `<button data-tab="${k}">${n}</button>`).join('')}</nav></div></header><main></main><div id="cartbar"></div>`;
+    <nav>${tabs.map(([k, n]) => `<button data-tab="${k}">${n}</button>`).join('')}${!me.shop.locked || boss() ? `${lead() ? '<button data-tab="expenses">Expenses</button><button data-tab="suppliers">Suppliers</button><button data-tab="losses">Loss &amp; damage</button>' : ''}<button data-tab="attendance">Attendance</button><button data-tab="cash">Cash count</button><button data-tab="notices">Team notices</button>${boss() ? '<button data-tab="profit">Profit</button>' : ''}` : ''}</nav></div></header><main></main><div id="cartbar"></div>`;
   on('[data-tab]', el => go(el.dataset.tab));
   on('#logout', async () => { await api('/api/logout', 'POST', {}); me = null; cart.clear(); showAuth('login'); });
   on('#syncnow', async () => { await syncOfflineChanges(); await prepareOfflineData(); toast('This device has been synchronized for offline work.'); });
@@ -262,7 +262,7 @@ async function go(name) {
   document.querySelectorAll('[data-tab]').forEach(b => b.classList.toggle('on', b.dataset.tab === name));
   $('main').innerHTML = '<p class="muted">Loading…</p>';
   $('#cartbar').innerHTML = '';
-  await ({ dashboard: viewDashboard, sell: viewSell, open: viewOpen, receipts: () => viewDocuments('sale'), products: viewProducts, customers: viewCustomers, records: viewRecords, staff: viewStaff, settings: viewSettings, credit: viewCredit, agreements: viewAgreements, account: viewAccount })[name]();
+  await ({ dashboard: viewDashboard, sell: viewSell, open: viewOpen, receipts: () => viewDocuments('sale'), products: viewProducts, customers: viewCustomers, expenses: viewExpenses, suppliers: viewSuppliers, losses: viewLosses, attendance: viewAttendance, cash: viewCash, profit: viewProfit, notices: viewNotices, records: viewRecords, staff: viewStaff, settings: viewSettings, credit: viewCredit, agreements: viewAgreements, account: viewAccount })[name]();
 }
 
 /* ---------- role-aware operational dashboard ---------- */
@@ -623,6 +623,42 @@ function creditForm() {
   const photo = bindPhoto(m);
   onSubmit(m.querySelector('form'), async values => { await photo.busy; await api('/api/credits', 'POST', { ...values, customerPhotoData: photo.data }); closeModal(); await go('credit'); toast('Credit record saved. Due reminders are active while the app is open.'); });
 }
+
+/* ---------- day-to-day business operations ---------- */
+async function viewExpenses() {
+  const rows = await api('/api/expenses');
+  $('main').innerHTML = `<div class="row between"><div><h1>Expenses</h1><p class="muted">Keep every business cost in one auditable record.</p></div><button class="primary" id="newexpense">Record expense</button></div><div style="margin-top:1rem">${rows.map(x => `<div class="card"><div class="row between"><div><b>${esc(x.category)}</b><div class="small muted">${esc(x.description)}${x.paidTo ? ` · paid to ${esc(x.paidTo)}` : ''} · ${esc(x.day)} · ${esc(x.by)}</div></div><div class="right"><b>${money(x.amount)}</b>${boss() ? `<button class="danger" data-delete-expense="${x.id}">Delete</button>` : ''}</div></div></div>`).join('') || '<div class="card"><p class="muted">No expenses recorded yet.</p></div>'}</div>`;
+  on('#newexpense', () => { const m = modal('Record expense', `<form><div class="two">${field('Amount', 'amount', 'type="number" min="0.01" step="0.01" required')}${field('Date', 'day', `type="date" value="${esc(me.today)}"`)}</div><div class="two">${field('Category', 'category', 'required placeholder="Rent, transport, supplies…"')}${field('Paid to <span class="muted">(optional)</span>', 'paidTo')}</div><label>Description<textarea name="description" required maxlength="240" rows="3"></textarea></label><button class="primary" type="submit">Save expense</button></form>`); onSubmit(m.querySelector('form'), async v => { await api('/api/expenses', 'POST', v); closeModal(); await go('expenses'); toast('Expense saved'); }); });
+  on('[data-delete-expense]', el => { if (confirm('Delete this expense?')) run(async () => { await api(`/api/expenses/${el.dataset.deleteExpense}`, 'DELETE', {}); await go('expenses'); }); });
+}
+async function viewSuppliers() {
+  const rows = await api('/api/suppliers');
+  $('main').innerHTML = `<div class="row between"><div><h1>Suppliers</h1><p class="muted">Keep supplier contacts ready for reorders and price checks.</p></div><button class="primary" id="newsupplier">Add supplier</button></div><div style="margin-top:1rem">${rows.map(x => `<div class="card"><div class="row between"><div><b>${esc(x.name)}</b><div class="small muted">${esc(x.phone || x.email || 'No contact saved')}</div>${x.address ? `<div class="small muted">${esc(x.address)}</div>` : ''}</div><div class="row"><button data-edit-supplier="${x.id}">Edit</button>${boss() ? `<button class="danger" data-delete-supplier="${x.id}">Delete</button>` : ''}</div></div>${x.notes ? `<p class="small muted">${esc(x.notes)}</p>` : ''}</div>`).join('') || '<div class="card"><p class="muted">No suppliers added yet.</p></div>'}</div>`;
+  const form = supplier => { const m = modal(supplier ? 'Edit supplier' : 'Add supplier', `<form>${field('Supplier name', 'name', 'required', supplier?.name)}<div class="two">${field('Phone', 'phone', 'type="tel"', supplier?.phone)}${field('Email', 'email', 'type="email"', supplier?.email)}</div>${field('Address', 'address', '', supplier?.address)}<label>Notes<textarea name="notes" maxlength="500" rows="3">${esc(supplier?.notes || '')}</textarea></label><button class="primary" type="submit">Save supplier</button></form>`); onSubmit(m.querySelector('form'), async v => { await api(supplier ? `/api/suppliers/${supplier.id}` : '/api/suppliers', supplier ? 'PUT' : 'POST', v); closeModal(); await go('suppliers'); toast('Supplier saved'); }); };
+  on('#newsupplier', () => form()); on('[data-edit-supplier]', el => form(rows.find(x => x.id === el.dataset.editSupplier))); on('[data-delete-supplier]', el => { if (confirm('Delete this supplier?')) run(async () => { await api(`/api/suppliers/${el.dataset.deleteSupplier}`, 'DELETE', {}); await go('suppliers'); }); });
+}
+async function viewAttendance() {
+  const rows = await api('/api/attendance'); const mine = rows.find(x => x.userId === me.user.id && !x.clockOut);
+  const time = value => value ? new Date(value).toLocaleString() : 'Still clocked in';
+  $('main').innerHTML = `<div class="row between"><div><h1>Attendance</h1><p class="muted">Clock in before work and clock out when your shift ends.</p></div><button class="primary" id="attendance-action">${mine ? 'Clock out' : 'Clock in'}</button></div><div style="margin-top:1rem">${rows.map(x => `<div class="card"><b>${esc(x.user)}</b><div class="small muted">${esc(x.role)} · ${esc(x.day)} · In: ${esc(time(x.clockIn))} · Out: ${esc(time(x.clockOut))}</div></div>`).join('') || '<div class="card"><p class="muted">No attendance records yet.</p></div>'}</div>`;
+  on('#attendance-action', async () => { await api(mine ? '/api/attendance/clock-out' : '/api/attendance/clock-in', 'POST', {}); await go('attendance'); toast(mine ? 'Clocked out' : 'Clocked in'); });
+}
+async function viewCash() {
+  const rows = boss() ? await api('/api/cash-counts') : [];
+  $('main').innerHTML = `<div class="row between"><div><h1>Daily cash count</h1><p class="muted">Enter counted cash. The system compares it with completed cash sales.</p></div><button class="primary" id="newcash">Count cash</button></div><div style="margin-top:1rem">${boss() ? rows.map(x => `<div class="card"><div class="row between"><div><b>${esc(x.day)}</b><div class="small muted">Counted by ${esc(x.by)}${x.notes ? ` · ${esc(x.notes)}` : ''}</div></div><div class="right"><b>${money(x.actual)}</b><span class="small ${x.difference ? 'low' : 'muted'}">Expected ${money(x.expected)} · Difference ${money(Math.abs(x.difference))}${x.difference < 0 ? ' short' : x.difference > 0 ? ' over' : ''}</span></div></div></div>`).join('') || '<div class="card"><p class="muted">Only the boss can view all cash counts.</p></div>' : '<div class="card"><p class="muted">Your count is saved for the boss to compare with sales.</p></div>'}</div>`;
+  on('#newcash', () => { const m = modal('Count cash', `<form><div class="two">${field('Counted cash', 'actual', 'type="number" min="0" step="0.01" required')}${field('Business day', 'day', `type="date" value="${esc(me.today)}"`)}</div><label>Note <span class="muted">(optional)</span><textarea name="notes" maxlength="300" rows="3"></textarea></label><button class="primary" type="submit">Save count</button></form>`); onSubmit(m.querySelector('form'), async v => { await api('/api/cash-counts', 'POST', v); closeModal(); await go('cash'); toast('Cash count saved'); }); });
+}
+async function viewLosses() {
+  const [rows, productList] = await Promise.all([api('/api/losses'), api('/api/products')]);
+  $('main').innerHTML = `<div class="row between"><div><h1>Loss & damage</h1><p class="muted">Record damaged, expired, missing, or broken stock. Stock is adjusted immediately.</p></div><button class="primary" id="newloss">Record loss</button></div><div style="margin-top:1rem">${rows.map(x => `<div class="card"><div class="row between"><div><b>${esc(x.product)}</b><div class="small muted">${x.qty} units · ${esc(x.reason)} · ${esc(x.by)}</div>${x.note ? `<div class="small muted">${esc(x.note)}</div>` : ''}</div><span class="badge low">Stock adjusted</span></div></div>`).join('') || '<div class="card"><p class="muted">No losses or damage recorded.</p></div>'}</div>`;
+  on('#newloss', () => { const options = productList.filter(p => p.stock === null || p.stock > 0).map(p => `<option value="${p.id}">${esc(p.name)}${p.stock === null ? '' : ` (${p.stock} left)`}</option>`).join(''); const m = modal('Record loss or damage', `<form><label>Product<select name="productId" required><option value="">Choose product</option>${options}</select></label><div class="two">${field('Quantity', 'qty', 'type="number" min="1" step="1" required')}${field('Reason', 'reason', 'required placeholder="Damaged, expired, missing…"')}</div><label>Note <span class="muted">(optional)</span><textarea name="note" maxlength="300" rows="3"></textarea></label><button class="primary" type="submit">Adjust stock</button></form>`); onSubmit(m.querySelector('form'), async v => { await api('/api/losses', 'POST', v); closeModal(); await go('losses'); toast('Loss saved and stock adjusted'); }); });
+}
+async function viewProfit() {
+  const today = me.today; const render = async (from = today, to = today) => { const d = await api(`/api/profit?from=${encodeURIComponent(from)}&to=${encodeURIComponent(to)}`); $('main').innerHTML = `<div class="row between"><div><h1>Profit</h1><p class="muted">A boss-only estimate from completed sales, product costs, and recorded expenses.</p></div></div><form id="profit-range" class="row" style="margin:1rem 0">${field('From', 'from', `type="date" value="${esc(d.from)}"`)}${field('To', 'to', `type="date" value="${esc(d.to)}"`)}<button class="primary" type="submit">View</button></form><div class="stats">${stat('Revenue', money(d.revenue), `${d.itemCount} sale lines`)}${stat('Product cost', money(d.costs), d.costCoverage ? 'From saved product costs' : 'Add product costs for accuracy')}${stat('Expenses', money(d.expenses), 'Recorded in Expenses')}${stat('Net profit', money(d.netProfit), 'Revenue less product costs and expenses')}</div><div class="card"><p class="small muted">This is an operational estimate. Add a cost price to each product and record every expense for an accurate result. Tax, unpaid invoices, credit collections, and owner withdrawals are not treated as profit.</p></div>`; onSubmit($('#profit-range'), v => render(v.from, v.to)); }; await render();
+}
+async function viewNotices() {
+  const rows = await api('/api/notices'); $('main').innerHTML = `<div class="row between"><div><h1>Team notices</h1><p class="muted">${boss() ? 'Send operational messages to everyone, managers, or workers.' : 'Messages from your business owner.'}</p></div>${boss() ? '<button class="primary" id="newnotice">Send notice</button>' : ''}</div><div style="margin-top:1rem">${rows.map(x => `<div class="card"><div class="row between"><div><b>${esc(x.target === 'all' ? 'Everyone' : x.target)}</b><div>${esc(x.message)}</div><div class="small muted">From ${esc(x.by)} · ${new Date(x.at).toLocaleString()}</div></div>${boss() ? `<button class="danger" data-delete-notice="${x.id}">Delete</button>` : ''}</div></div>`).join('') || '<div class="card"><p class="muted">No team notices yet.</p></div>'}</div>`; on('#newnotice', () => { const m = modal('Send team notice', `<form><label>Send to<select name="target"><option value="all">Everyone</option><option value="manager">Managers</option><option value="worker">Workers</option></select></label><label>Message<textarea name="message" required maxlength="800" rows="5"></textarea></label><button class="primary" type="submit">Send notice</button></form>`); onSubmit(m.querySelector('form'), async v => { await api('/api/notices', 'POST', v); closeModal(); await go('notices'); toast('Team notice sent'); }); }); on('[data-delete-notice]', el => { if (confirm('Delete this notice?')) run(async () => { await api(`/api/notices/${el.dataset.deleteNotice}`, 'DELETE', {}); await go('notices'); }); });
+}
 async function viewAgreements() {
   const agreements = await api('/api/agreements');
   const today = me.today;
@@ -710,20 +746,39 @@ function creditAlarm() {
     osc.connect(gain).connect(audio.destination); osc.start(); osc.stop(audio.currentTime + .65);
   } catch {}
 }
+function stopCreditAlarm() {
+  if (creditAlarmTimer) clearInterval(creditAlarmTimer); creditAlarmTimer = null;
+  try { speechSynthesis.cancel(); } catch {}
+  document.querySelector('#credit-alarm')?.remove();
+}
+function speakCreditAlert(items) {
+  if (!('speechSynthesis' in window)) return;
+  const summary = items.slice(0, 3).map(x => `${x.customer} has not paid ${Docs.fmt(me.shop, x.amount)} for ${x.item}.`).join(' ');
+  try { speechSynthesis.cancel(); const message = new SpeechSynthesisUtterance(`Attention. Overdue credit payment. ${summary}`); message.rate = .9; message.pitch = 1; speechSynthesis.speak(message); } catch {}
+}
+function showCreditAlarm(items) {
+  if (document.querySelector('#credit-alarm')) return;
+  const details = items.map(x => `<article class="credit-alarm-item"><b>${esc(x.customer)}</b><span>${esc(x.item)}</span><strong>${money(x.amount)}</strong><small>Due ${esc(x.due)} · ${x.kind === 'agreement' ? 'credit agreement' : 'credit record'}</small></article>`).join('');
+  const alarm = document.createElement('section'); alarm.id = 'credit-alarm'; alarm.setAttribute('role', 'alertdialog'); alarm.setAttribute('aria-modal', 'true');
+  alarm.innerHTML = `<div class="credit-alarm-panel"><p class="eyebrow">Payment overdue</p><h1>Credit payment alarm</h1><p class="credit-alarm-lead">Action is needed for the following customer credit payment${items.length === 1 ? '' : 's'}.</p><div class="credit-alarm-list">${details}</div><div class="credit-alarm-actions"><button class="primary" id="creditalarmgo">Open Credit page</button><button id="creditalarmsnooze">Silence for this reminder period</button></div><p class="small">The alarm repeats while this screen is open. Mark paid records only after payment has been confirmed.</p></div>`;
+  document.body.appendChild(alarm); creditAlarm(); creditAlarmTimer = setInterval(creditAlarm, 2200); speakCreditAlert(items);
+  alarm.querySelector('#creditalarmgo').onclick = async () => { stopCreditAlarm(); await go('credit'); };
+  alarm.querySelector('#creditalarmsnooze').onclick = () => { stopCreditAlarm(); lastCreditAlert = Date.now(); };
+}
 async function checkCreditAlerts() {
-  if (!me || !lead() || modalOpen() || document.hidden || !navigator.onLine) return;
+  if (!me || modalOpen() || document.hidden || !navigator.onLine) return;
   try {
     const alerts = await api('/api/credit-alerts');
     if (!alerts.overdue.length || Date.now() - lastCreditAlert < alerts.intervalMinutes * 60e3) return;
-    lastCreditAlert = Date.now(); creditAlarm();
+    lastCreditAlert = Date.now();
     const names = alerts.overdue.slice(0, 3).map(x => x.customer).join(', ');
     const label = `${alerts.overdue.length} credit payment${alerts.overdue.length === 1 ? '' : 's'} due: ${names}`;
-    toast(label, true);
+    toast(label, true); showCreditAlarm(alerts.overdue);
     if (window.Notification?.permission === 'granted') { try { new Notification('MAT Records: credit payment due', { body: label }); } catch {} }
   } catch {}
 }
 setInterval(async () => {
-  if (!me || !boss() || modalOpen() || document.hidden) return;
+  if (!me || modalOpen() || document.hidden) return;
   try { me = await api('/api/me'); await checkDayEnd(); await checkCreditAlerts(); } catch {}
 }, 30000);
 document.addEventListener('visibilitychange', () => {

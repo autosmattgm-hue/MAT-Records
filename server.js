@@ -31,7 +31,7 @@ fs.mkdirSync(PHOTOS, { recursive: true });
 fs.mkdirSync(path.join(DATA, 'backups'), { recursive: true });
 
 /* ---------- storage ---------- */
-const emptyDb = () => ({ shops: [], users: [], sessions: {}, products: [], txns: [], log: [], customers: [], inventory: [], agreements: [], credits: [] });
+const emptyDb = () => ({ shops: [], users: [], sessions: {}, products: [], txns: [], log: [], customers: [], inventory: [], agreements: [], credits: [], expenses: [], suppliers: [], cashCounts: [], attendance: [], losses: [], notices: [] });
 // Vercel environment variables are strings.  Accept either the three
 // individual service-account fields, or one complete service-account JSON
 // value. The latter is easier to paste safely in the Vercel dashboard and
@@ -73,7 +73,7 @@ if (!firestoreEnabled && fs.existsSync(DB_FILE)) db = JSON.parse(fs.readFileSync
 // Forward-compatible migration for stores created before inventory and customer
 // records were introduced. Existing records are preserved exactly as they are.
 function normalizeDb() {
-  for (const key of ['shops', 'users', 'products', 'txns', 'log', 'customers', 'inventory', 'agreements', 'credits']) {
+  for (const key of ['shops', 'users', 'products', 'txns', 'log', 'customers', 'inventory', 'agreements', 'credits', 'expenses', 'suppliers', 'cashCounts', 'attendance', 'losses', 'notices']) {
     if (!Array.isArray(db[key])) db[key] = [];
   }
   if (!db.sessions || typeof db.sessions !== 'object' || Array.isArray(db.sessions)) db.sessions = {};
@@ -659,25 +659,69 @@ route('DELETE', '/api/agreements/:id', 'boss', ({ ctx, params }) => {
 });
 
 /* credit collection and due-date reminders */
-route('GET', '/api/credits', 'any', ({ ctx }) => mine(db.credits, ctx).filter(c => ctx.user.role !== 'worker' || c.byId === ctx.user.id).slice().reverse());
+function creditView(c) {
+  const paidAmount = Math.min(c.amount, Number.isInteger(c.paidAmount) ? c.paidAmount : (c.status === 'paid' ? c.amount : 0));
+  return { ...c, paidAmount, balance: Math.max(0, c.amount - paidAmount), payments: Array.isArray(c.payments) ? c.payments : [] };
+}
+route('GET', '/api/credits', 'any', ({ ctx }) => mine(db.credits, ctx).filter(c => ctx.user.role !== 'worker' || c.byId === ctx.user.id).slice().reverse().map(creditView));
 route('POST', '/api/credits', 'any', ({ ctx, b }) => {
   const customer = text(b.customer, 80), phone = text(b.phone, 40), item = text(b.item, 120), amount = money(b.amount, 'Credit amount');
   need(customer && phone && item, 'Customer name, phone number, and item are required');
   const due = text(b.due, 30) || businessDay(ctx.shop);
   need(/^\d{4}-\d{2}-\d{2}$/.test(due), 'Payment due date is not valid');
-  const credit = { id: id(), shopId: ctx.shop.id, no: `CRD-${String((ctx.shop.counters.credit = (ctx.shop.counters.credit || 0) + 1)).padStart(5, '0')}`, customer, phone, item, amount, due, customerPhotoData: inlineCustomerPhoto(b.customerPhotoData), status: 'open', at: Date.now(), by: ctx.user.name, byId: ctx.user.id };
+  const credit = { id: id(), shopId: ctx.shop.id, no: `CRD-${String((ctx.shop.counters.credit = (ctx.shop.counters.credit || 0) + 1)).padStart(5, '0')}`, customer, phone, item, amount, due, customerPhotoData: inlineCustomerPhoto(b.customerPhotoData), paidAmount: 0, payments: [], status: 'open', at: Date.now(), by: ctx.user.name, byId: ctx.user.id };
   db.credits.push(credit); log(ctx, `Recorded credit ${credit.no} for ${customer}; due ${due}`); return credit;
+});
+route('POST', '/api/credits/:id/payment', 'lead', ({ ctx, params, b }) => {
+  const credit = mine(db.credits, ctx).find(c => c.id === params.id); need(credit, 'Credit record not found', 404);
+  need(credit.status !== 'paid', 'This credit has already been paid');
+  const amount = money(b.amount, 'Payment amount'); const previous = Number.isInteger(credit.paidAmount) ? credit.paidAmount : 0;
+  need(amount > 0 && amount <= credit.amount - previous, 'Payment must be more than zero and no more than the remaining balance');
+  const payment = { id: id(), amount, note: text(b.note, 240), at: Date.now(), by: ctx.user.name, payment: text(b.payment, 30) || 'Cash' };
+  credit.payments = Array.isArray(credit.payments) ? credit.payments : []; credit.payments.push(payment); credit.paidAmount = previous + amount;
+  if (credit.paidAmount >= credit.amount) { credit.status = 'paid'; credit.paidAt = payment.at; credit.paidBy = ctx.user.name; }
+  log(ctx, `Recorded ${ctx.shop.currency} ${(amount / 100).toFixed(2)} payment for ${credit.no}${credit.status === 'paid' ? ' (fully paid)' : ''}`);
+  return creditView(credit);
 });
 route('POST', '/api/credits/:id/settle', 'boss', ({ ctx, params }) => {
   const credit = mine(db.credits, ctx).find(c => c.id === params.id); need(credit, 'Credit record not found', 404);
-  credit.status = 'paid'; credit.paidAt = Date.now(); credit.paidBy = ctx.user.name; log(ctx, `Marked credit ${credit.no} as paid`); return credit;
+  const outstanding = credit.amount - (Number.isInteger(credit.paidAmount) ? credit.paidAmount : 0);
+  if (outstanding > 0) { credit.payments = Array.isArray(credit.payments) ? credit.payments : []; credit.payments.push({ id: id(), amount: outstanding, note: 'Marked fully paid by boss', at: Date.now(), by: ctx.user.name, payment: 'Cash' }); credit.paidAmount = credit.amount; }
+  credit.status = 'paid'; credit.paidAt = Date.now(); credit.paidBy = ctx.user.name; log(ctx, `Marked credit ${credit.no} as paid`); return creditView(credit);
 });
-route('GET', '/api/credit-alerts', 'lead', ({ ctx }) => {
+route('GET', '/api/credit-alerts', 'any', ({ ctx }) => {
   const today = businessDay(ctx.shop);
-  const credits = mine(db.credits, ctx).filter(c => c.status === 'open' && c.due <= today && (ctx.user.role !== 'worker' || c.byId === ctx.user.id));
-  const agreements = mine(db.agreements, ctx).filter(a => a.status !== 'met' && a.due <= today);
+  // An account becomes overdue after its payment date has ended, not at the
+  // beginning of the day on which it is still due.
+  const credits = mine(db.credits, ctx).filter(c => c.status === 'open' && c.due < today && (ctx.user.role !== 'worker' || c.byId === ctx.user.id));
+  const agreements = ctx.user.role === 'worker' ? [] : mine(db.agreements, ctx).filter(a => a.status !== 'met' && a.due < today);
   return { today, intervalMinutes: ctx.shop.creditReminderMinutes || 120, overdue: [...credits.map(c => ({ kind: 'credit', ...c })), ...agreements.map(a => ({ kind: 'agreement', ...a }))] };
 });
+
+/* operations: expenses, suppliers, cash, attendance, loss and team notices */
+route('GET', '/api/expenses', 'lead', ({ ctx }) => mine(db.expenses, ctx).slice().sort((a, b) => b.at - a.at));
+route('POST', '/api/expenses', 'lead', ({ ctx, b }) => {
+  const amount = money(b.amount, 'Expense amount'), category = text(b.category, 60), description = text(b.description, 240), paidTo = text(b.paidTo, 100);
+  need(category && description, 'Expense category and description are required'); const day = /^\d{4}-\d\d-\d\d$/.test(b.day || '') ? b.day : businessDay(ctx.shop);
+  const entry = { id: id(), shopId: ctx.shop.id, amount, category, description, paidTo, day, at: Date.now(), by: ctx.user.name, byId: ctx.user.id };
+  db.expenses.push(entry); log(ctx, `Recorded expense: ${category} (${ctx.shop.currency} ${(amount / 100).toFixed(2)})`); return entry;
+});
+route('DELETE', '/api/expenses/:id', 'boss', ({ ctx, params }) => { const i = db.expenses.findIndex(x => x.shopId === ctx.shop.id && x.id === params.id); need(i >= 0, 'Expense not found', 404); const [x] = db.expenses.splice(i, 1); log(ctx, `Deleted expense ${x.category}`); return {}; });
+route('GET', '/api/suppliers', 'lead', ({ ctx }) => mine(db.suppliers, ctx).filter(x => !x.archived).slice().sort((a, b) => a.name.localeCompare(b.name)));
+route('POST', '/api/suppliers', 'lead', ({ ctx, b }) => { const name = text(b.name, 100); need(name, 'Supplier name is required'); const entry = { id: id(), shopId: ctx.shop.id, name, phone: text(b.phone, 40), email: text(b.email, 120), address: text(b.address, 240), notes: text(b.notes, 500), at: Date.now(), by: ctx.user.name }; db.suppliers.push(entry); log(ctx, `Added supplier ${name}`); return entry; });
+route('PUT', '/api/suppliers/:id', 'lead', ({ ctx, params, b }) => { const entry = mine(db.suppliers, ctx).find(x => x.id === params.id && !x.archived); need(entry, 'Supplier not found', 404); const name = text(b.name, 100); need(name, 'Supplier name is required'); Object.assign(entry, { name, phone: text(b.phone, 40), email: text(b.email, 120), address: text(b.address, 240), notes: text(b.notes, 500), updatedAt: Date.now() }); log(ctx, `Updated supplier ${name}`); return entry; });
+route('DELETE', '/api/suppliers/:id', 'boss', ({ ctx, params }) => { const entry = mine(db.suppliers, ctx).find(x => x.id === params.id && !x.archived); need(entry, 'Supplier not found', 404); entry.archived = true; log(ctx, `Archived supplier ${entry.name}`); return {}; });
+route('GET', '/api/attendance', 'any', ({ ctx }) => mine(db.attendance, ctx).filter(x => ctx.user.role !== 'worker' || x.userId === ctx.user.id).slice().sort((a, b) => b.clockIn - a.clockIn));
+route('POST', '/api/attendance/clock-in', 'any', ({ ctx }) => { const day = businessDay(ctx.shop); let entry = mine(db.attendance, ctx).find(x => x.userId === ctx.user.id && x.day === day); need(!entry, 'You are already clocked in for today'); entry = { id: id(), shopId: ctx.shop.id, userId: ctx.user.id, user: ctx.user.name, role: ctx.user.role, day, clockIn: Date.now(), clockOut: null }; db.attendance.push(entry); log(ctx, `${ctx.user.name} clocked in`); return entry; });
+route('POST', '/api/attendance/clock-out', 'any', ({ ctx }) => { const entry = mine(db.attendance, ctx).find(x => x.userId === ctx.user.id && !x.clockOut); need(entry, 'No open clock-in was found'); entry.clockOut = Date.now(); log(ctx, `${ctx.user.name} clocked out`); return entry; });
+route('GET', '/api/cash-counts', 'boss', ({ ctx }) => mine(db.cashCounts, ctx).slice().sort((a, b) => b.at - a.at));
+route('POST', '/api/cash-counts', 'any', ({ ctx, b }) => { const day = /^\d{4}-\d\d-\d\d$/.test(b.day || '') ? b.day : businessDay(ctx.shop); const actual = money(b.actual, 'Counted cash'); const expected = mine(db.txns, ctx).filter(t => t.type === 'sale' && t.status === 'completed' && t.day === day && t.payment === 'Cash').reduce((n, t) => n + t.total, 0); const entry = { id: id(), shopId: ctx.shop.id, day, expected, actual, difference: actual - expected, notes: text(b.notes, 300), at: Date.now(), by: ctx.user.name, byId: ctx.user.id }; db.cashCounts.push(entry); log(ctx, `Cash count for ${day}: ${ctx.shop.currency} ${(actual / 100).toFixed(2)}`); return entry; });
+route('GET', '/api/losses', 'lead', ({ ctx }) => mine(db.losses, ctx).slice().sort((a, b) => b.at - a.at));
+route('POST', '/api/losses', 'lead', ({ ctx, b }) => { const p = mine(db.products, ctx).find(x => x.id === text(b.productId, 60) && !x.archived); need(p, 'Choose a current product'); const qty = Number(b.qty); need(Number.isInteger(qty) && qty > 0, 'Quantity must be a whole number above zero'); need(p.stock === null || p.stock >= qty, `Only ${p.stock} of ${p.name} remains in stock`); if (p.stock !== null) { p.stock -= qty; movement(ctx, p, -qty, 'Loss or damage', 'LOSS'); } const entry = { id: id(), shopId: ctx.shop.id, productId: p.id, product: p.name, qty, reason: text(b.reason, 80) || 'Loss or damage', note: text(b.note, 300), at: Date.now(), by: ctx.user.name }; db.losses.push(entry); log(ctx, `Recorded ${qty} ${p.name} as ${entry.reason}`); return entry; });
+route('GET', '/api/notices', 'any', ({ ctx }) => mine(db.notices, ctx).filter(x => !x.archived && (!x.target || x.target === 'all' || x.target === ctx.user.role)).slice().sort((a, b) => b.at - a.at));
+route('POST', '/api/notices', 'boss', ({ ctx, b }) => { const message = text(b.message, 800); need(message, 'Write a message for the team'); const target = ['all', 'manager', 'worker'].includes(b.target) ? b.target : 'all'; const entry = { id: id(), shopId: ctx.shop.id, message, target, at: Date.now(), by: ctx.user.name }; db.notices.push(entry); log(ctx, `Sent a ${target} team notice`); return entry; });
+route('DELETE', '/api/notices/:id', 'boss', ({ ctx, params }) => { const entry = mine(db.notices, ctx).find(x => x.id === params.id && !x.archived); need(entry, 'Notice not found', 404); entry.archived = true; log(ctx, 'Deleted a team notice'); return {}; });
+route('GET', '/api/profit', 'boss', ({ ctx, query }) => { const from = /^\d{4}-\d\d-\d\d$/.test(query.get('from') || '') ? query.get('from') : businessDay(ctx.shop); const to = /^\d{4}-\d\d-\d\d$/.test(query.get('to') || '') ? query.get('to') : from; need(from <= to, 'Start date must be before end date'); const sales = mine(db.txns, ctx).filter(t => t.type === 'sale' && t.status === 'completed' && t.day >= from && t.day <= to); const revenue = sales.reduce((n, t) => n + t.total, 0); const costs = sales.reduce((n, t) => n + t.items.reduce((sum, item) => { const p = mine(db.products, ctx).find(x => x.id === item.productId); return sum + (p && Number.isInteger(p.costPrice) ? p.costPrice * item.qty : 0); }, 0), 0); const expenses = mine(db.expenses, ctx).filter(x => x.day >= from && x.day <= to).reduce((n, x) => n + x.amount, 0); return { from, to, revenue, costs, expenses, grossProfit: revenue - costs, netProfit: revenue - costs - expenses, costCoverage: sales.flatMap(t => t.items).filter(i => { const p = mine(db.products, ctx).find(x => x.id === i.productId); return p && Number.isInteger(p.costPrice); }).length, itemCount: sales.flatMap(t => t.items).length }; });
 
 /* selling */
 route('POST', '/api/txns', 'any', ({ ctx, b }) => {
