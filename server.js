@@ -185,15 +185,34 @@ async function creditDraft(ctx, b) {
   } catch { return { text: fallback, ai: false, notice: 'NVIDIA AI was unavailable. A safe review-required template was created.' }; }
   finally { clearTimeout(timer); }
 }
-async function businessAssistant(ctx, question) {
+function aiMessageCommand(ctx, question) {
+  const match = /^(?:please\s+)?(?:send|tell)\s+(?:a\s+)?(?:message\s+)?to\s+(?:the\s+)?(all staff|everyone|all managers?|managers?|all workers?|workers?|[a-z][a-z .'-]{1,59})\s*(?:that|saying|:|-)\s*(.+)$/i.exec(String(question || '').trim());
+  if (!match) return null;
+  if (ctx.user.role !== 'boss') return { answer: 'Only the boss can send messages. Use “Send a question to the boss” to ask for help.' };
+  const destination = match[1].trim().toLowerCase(), message = text(match[2], 1200); need(message, 'Write the message after the recipient');
+  let target = '', recipient = null;
+  if (['all staff', 'everyone'].includes(destination)) target = 'all';
+  else if (destination.includes('manager')) target = 'manager';
+  else if (destination.includes('worker')) target = 'worker';
+  else recipient = mine(db.users, ctx).find(u => u.active && u.role !== 'boss' && u.name.toLowerCase() === destination);
+  if (!target && !recipient) return { answer: `I could not find an active staff member named “${match[1].trim()}”. Use their exact name, or say managers, workers, or everyone.` };
+  const entry = { id: id(), shopId: ctx.shop.id, subject: 'Message from the boss', message, target, recipientId: recipient?.id || '', recipientName: recipient?.name || '', at: Date.now(), by: ctx.user.name, byId: ctx.user.id, readBy: { [ctx.user.id]: Date.now() } };
+  db.messages.push(entry); log(ctx, `Business Boss AI sent a ${recipient ? `direct message to ${recipient.name}` : `${target} announcement`}`);
+  return { action: 'message_sent', answer: `Message sent to ${recipient ? recipient.name : target === 'all' ? 'everyone' : `all ${target}s`}.` };
+}
+async function businessAssistant(ctx, question, history = []) {
+  const command = aiMessageCommand(ctx, question); if (command) return { ai: false, ...command };
   const products = mine(db.products, ctx).filter(p => !p.archived).slice(0, 80).map(p => `${p.name}: ${ctx.shop.currency} ${(p.price / 100).toFixed(2)}${p.stock === null ? '' : `, stock ${p.stock}`}`).join('\n');
   const today = businessDay(ctx.shop); const own = ctx.user.role === 'worker' ? db.txns.filter(t => t.shopId === ctx.shop.id && t.byId === ctx.user.id && t.day === today) : [];
   const sales = ctx.user.role === 'boss' ? mine(db.txns, ctx).filter(t => t.type === 'sale' && t.status === 'completed' && t.day === today) : own;
-  const facts = `Business: ${ctx.shop.name}\nUser role: ${ctx.user.role}\nToday: ${today}\nVisible sale count today: ${sales.length}\nVisible sales total: ${ctx.shop.currency} ${(sales.reduce((n, t) => n + t.total, 0) / 100).toFixed(2)}\nProducts:\n${products || 'No products recorded.'}`;
+  const low = mine(db.products, ctx).filter(p => !p.archived && p.stock !== null && p.stock <= (Number.isInteger(p.minStock) ? p.minStock : 5)).map(p => p.name).slice(0, 12);
+  const openCredits = ctx.user.role === 'worker' ? 0 : mine(db.credits, ctx).filter(c => c.status === 'open').length;
+  const facts = `Business: ${ctx.shop.name}\nUser role: ${ctx.user.role}\nToday: ${today}\nVisible sale count today: ${sales.length}\nVisible sales total: ${ctx.shop.currency} ${(sales.reduce((n, t) => n + t.total, 0) / 100).toFixed(2)}\nOpen credit records visible: ${openCredits}\nLow stock products: ${low.join(', ') || 'None'}\nProducts:\n${products || 'No products recorded.'}`;
   if (!process.env.NVIDIA_API_KEY) return { ai: false, answer: `AI is not configured on the server. I can still show store information: ${facts.replace(/\n/g, '; ')}` };
   const controller = new AbortController(), timer = setTimeout(() => controller.abort(), 25000);
   try {
-    const response = await fetch('https://integrate.api.nvidia.com/v1/chat/completions', { method: 'POST', signal: controller.signal, headers: { Authorization: `Bearer ${process.env.NVIDIA_API_KEY}`, 'Content-Type': 'application/json' }, body: JSON.stringify({ model: process.env.NVIDIA_MODEL || 'nvidia/nemotron-3.5-bolt-e4b', temperature: .25, max_tokens: 900, messages: [{ role: 'system', content: 'You are MAT Business Boss AI, a practical, professional business operations assistant. Answer business questions clearly and help the user work inside this store. Use only the store facts provided for store-specific claims. Never invent records, money, customers, staff information, legal advice, or actions you did not perform. Respect the user role: workers must not receive confidential business-wide totals or product cost data. For general business advice, be clear it is guidance, not professional legal, tax, or financial advice. Use short headings and plain text, not markdown tables.' }, { role: 'user', content: `${facts}\n\nQuestion: ${question}` }] }) });
+    const prior = (Array.isArray(history) ? history : []).slice(-8).map(row => ({ role: row?.role === 'assistant' ? 'assistant' : 'user', content: text(row?.content, 1200) })).filter(row => row.content);
+    const response = await fetch('https://integrate.api.nvidia.com/v1/chat/completions', { method: 'POST', signal: controller.signal, headers: { Authorization: `Bearer ${process.env.NVIDIA_API_KEY}`, 'Content-Type': 'application/json' }, body: JSON.stringify({ model: process.env.NVIDIA_MODEL || 'nvidia/nemotron-3.5-bolt-e4b', temperature: .25, max_tokens: 1100, messages: [{ role: 'system', content: 'You are MAT Business Boss AI, a practical, professional business operations assistant. Answer business questions clearly and help the user work inside this store. Use only the store facts provided for store-specific claims. Never invent records, money, customers, staff information, legal advice, or actions you did not perform. Respect the user role: workers must not receive confidential business-wide totals, other staff data, customer records, or product cost data. For general business advice, be clear it is guidance, not professional legal, tax, or financial advice. Give an actionable answer with short headings and plain text. Do not use markdown tables.' }, ...prior, { role: 'user', content: `${facts}\n\nCurrent question: ${question}` }] }) });
     const json = await response.json().catch(() => ({})); const answer = text(json?.choices?.[0]?.message?.content, 7000);
     if (!response.ok || !answer) throw new Error('AI provider unavailable'); return { ai: true, answer };
   } catch { return { ai: false, answer: 'Business Boss AI is temporarily unavailable. Check the NVIDIA_API_KEY and model in the server environment, then try again.' }; }
@@ -790,7 +809,14 @@ route('POST', '/api/mailbox/to-boss', 'any', ({ ctx, b }) => {
   db.messages.push(entry); log(ctx, `${ctx.user.name} sent a message to the boss`); return entry;
 });
 route('GET', '/api/ai/status', 'any', () => ({ configured: Boolean(process.env.NVIDIA_API_KEY), provider: 'NVIDIA NIM', model: process.env.NVIDIA_MODEL || 'nvidia/nemotron-3.5-bolt-e4b' }));
-route('POST', '/api/ai/assistant', 'any', async ({ ctx, b }) => { const question = text(b.question, 1600); need(question, 'Ask Business Boss AI a question'); return businessAssistant(ctx, question); });
+route('POST', '/api/ai/assistant', 'any', async ({ ctx, b }) => { const question = text(b.question, 1600); need(question, 'Ask Business Boss AI a question'); return businessAssistant(ctx, question, b.history); });
+route('GET', '/api/ai/briefing', 'boss', ({ ctx }) => {
+  const today = businessDay(ctx.shop); const sales = mine(db.txns, ctx).filter(t => t.type === 'sale' && t.status === 'completed' && t.day === today);
+  const revenue = sales.reduce((n, t) => n + t.total, 0), tax = sales.reduce((n, t) => n + t.tax, 0), expenses = mine(db.expenses, ctx).filter(x => x.day === today).reduce((n, x) => n + x.amount, 0);
+  const lowStock = mine(db.products, ctx).filter(p => !p.archived && p.stock !== null && p.stock <= (Number.isInteger(p.minStock) ? p.minStock : 5)).map(p => ({ name: p.name, stock: p.stock }));
+  const overdue = mine(db.credits, ctx).filter(c => c.status === 'open' && c.due < today).map(c => ({ no: c.no, customer: c.customer, item: c.item, amount: c.amount, due: c.due }));
+  return { day: today, revenue, tax, expenses, sales: sales.length, items: sales.reduce((n, t) => n + t.items.reduce((sum, i) => sum + i.qty, 0), 0), lowStock, overdue, health: storeHealthReport(ctx) };
+});
 route('GET', '/api/ai/store-health', 'boss', ({ ctx }) => storeHealthReport(ctx));
 route('POST', '/api/ai/monitor', 'boss', ({ ctx }) => {
   const report = storeHealthReport(ctx); const fingerprint = report.findings.map(x => `${x.title}:${x.detail}`).join('|');
@@ -810,8 +836,9 @@ route('GET', '/api/profit', 'boss', ({ ctx, query }) => {
   const netSales = sales.reduce((n, t) => n + Math.max(0, (Number.isInteger(t.subtotal) ? t.subtotal : t.total) - (t.discount || 0)), 0);
   const costed = lines.filter(x => Number.isInteger(x.item.costPrice) ? x.item.costPrice > 0 : x.product && Number.isInteger(x.product.costPrice) && x.product.costPrice > 0);
   const costs = costed.reduce((n, x) => n + (Number.isInteger(x.item.costPrice) ? x.item.costPrice : x.product.costPrice) * x.item.qty, 0);
-  const missingCostLines = lines.length - costed.length; const expenses = mine(db.expenses, ctx).filter(x => x.day >= from && x.day <= to).reduce((n, x) => n + x.amount, 0);
-  return { from, to, grossSales, tax, netSales, costs, expenses, grossProfit: netSales - costs, netProfit: netSales - costs - expenses, costedLines: costed.length, missingCostLines, itemCount: lines.length, complete: missingCostLines === 0 };
+  const missing = lines.filter(x => !costed.includes(x)); const missingCostLines = missing.length; const expenses = mine(db.expenses, ctx).filter(x => x.day >= from && x.day <= to).reduce((n, x) => n + x.amount, 0);
+  const missingProducts = [...new Set(missing.map(x => x.item.name))].slice(0, 30);
+  return { from, to, grossSales, tax, netSales, costs, expenses, grossProfit: netSales - costs, netProfit: netSales - costs - expenses, costedLines: costed.length, missingCostLines, missingProducts, itemCount: lines.length, complete: missingCostLines === 0 };
 });
 
 /* selling */
