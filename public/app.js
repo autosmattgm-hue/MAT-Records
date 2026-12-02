@@ -5,7 +5,7 @@ const store = {
   get(k) { try { return localStorage.getItem(k); } catch { return null; } },
   set(k, v) { try { localStorage.setItem(k, v); } catch {} }
 };
-let me = null, products = [], tab = 'dashboard', cart = new Map(), search = '', installEvent = null, stopCamera = null, snoozed = '', recRange = null, offlineScope = '', offlineUnlocked = false, lastCreditAlert = 0, creditAlarmTimer = null, mailAlarmTimer = null, lastMailAlert = '', autoRefreshing = false;
+let me = null, products = [], tab = 'dashboard', cart = new Map(), search = '', installEvent = null, stopCamera = null, snoozed = '', recRange = null, offlineScope = '', offlineUnlocked = false, lastCreditAlert = 0, creditAlarmTimer = null, mailAlarmTimer = null, lastMailAlert = '', autoRefreshing = false, lastHealthCheck = 0;
 let pendingScan = new URLSearchParams(location.search).get('p');
 const publicProductCode = new URLSearchParams(location.search).get('product');
 const money = c => esc(Docs.fmt(me.shop, c));
@@ -244,7 +244,7 @@ async function boot() {
   const downloaded = await prepareOfflineData();
   closeModal(); shell(); await go('dashboard');
   if (pendingScan) { const code = pendingScan; pendingScan = null; history.replaceState(null, '', '/'); found(code); }
-  else { checkDayEnd(); checkCreditAlerts(); checkMailbox(); }
+  else { checkDayEnd(); checkCreditAlerts(); checkMailbox(); checkStoreHealth(); }
   if (navigator.onLine && downloaded) toast('Offline data is ready on this device.');
 }
 async function showPublicProduct(code) {
@@ -280,14 +280,12 @@ async function go(name, quiet = false) {
   await ({ dashboard: viewDashboard, sell: viewSell, open: viewOpen, receipts: () => viewDocuments('sale'), products: viewProducts, customers: viewCustomers, expenses: viewExpenses, suppliers: viewSuppliers, losses: viewLosses, attendance: viewAttendance, cash: viewCash, profit: viewProfit, mailbox: viewMailbox, ai: viewAi, notices: viewNotices, records: viewRecords, staff: viewStaff, settings: viewSettings, credit: viewCredit, agreements: viewAgreements, account: viewAccount })[name]();
 }
 async function refreshActiveView() {
-  // Never replace a sale/cart, a protected report, an open dialog, or a form
-  // someone is actively typing in. All other record screens refresh quietly.
-  if (autoRefreshing || !me || !navigator.onLine || document.hidden || modalOpen() || ['sell', 'open', 'records', 'account', 'settings', 'staff'].includes(tab)) return;
-  const active = document.activeElement;
-  if (active && active.matches('input, textarea, select, [contenteditable="true"]')) return;
+  // Sync fresh data in the background. Re-rendering whole pages resets AI
+  // conversations, carts, forms and scroll position, so it is deliberately
+  // avoided. Screens refresh on their own next navigation or action.
+  if (autoRefreshing || !me || !navigator.onLine || document.hidden) return;
   autoRefreshing = true;
-  const y = window.scrollY;
-  try { me = await api('/api/me'); await go(tab, true); window.scrollTo(0, y); }
+  try { me = await api('/api/me'); await prepareOfflineData(); }
   catch {}
   finally { autoRefreshing = false; }
 }
@@ -705,9 +703,28 @@ async function checkMailbox() {
   if (!me || !navigator.onLine || document.hidden || modalOpen()) return;
   try { const unread = await api('/api/mailbox?unread=1'); const key = unread.map(x => x.id).join(','); if (key && key !== lastMailAlert) { lastMailAlert = key; showMailboxAlarm(unread); } if (!key) lastMailAlert = ''; } catch {}
 }
+async function checkStoreHealth() {
+  if (!me || !boss() || !navigator.onLine || Date.now() - lastHealthCheck < 10 * 60e3) return;
+  lastHealthCheck = Date.now();
+  try { await api('/api/ai/monitor', 'POST', {}); await checkMailbox(); } catch {}
+}
+function speakAi(text) {
+  if (!('speechSynthesis' in window)) return toast('Voice playback is not available in this browser.', true);
+  try { speechSynthesis.cancel(); const speech = new SpeechSynthesisUtterance(text); speech.rate = .92; speech.pitch = 1; speechSynthesis.speak(speech); } catch { toast('Voice playback could not start.', true); }
+}
+function listenForAi(textarea, button) {
+  const Recognition = window.SpeechRecognition || window.webkitSpeechRecognition;
+  if (!Recognition) throw new Error('Voice input is not supported in this browser. Use Chrome or another browser with speech recognition enabled.');
+  const recognition = new Recognition(); recognition.lang = navigator.language || 'en-US'; recognition.interimResults = true; recognition.continuous = false;
+  button.textContent = 'Listening…'; button.disabled = true;
+  recognition.onresult = e => { textarea.value = Array.from(e.results).map(r => r[0].transcript).join(' '); };
+  recognition.onerror = () => toast('Voice input could not hear you. Check microphone permission and try again.', true);
+  recognition.onend = () => { button.textContent = '🎤 Speak'; button.disabled = false; textarea.focus(); };
+  recognition.start();
+}
 async function viewAi() {
   const status = await api('/api/ai/status'); const history = [];
-  const render = () => { $('main').innerHTML = `<section style="max-width:900px;margin:auto"><div style="background:linear-gradient(135deg,#123cce,#08bde8);color:#fff;border-radius:20px 20px 0 0;padding:1.3rem"><div class="row between"><div><p class="eyebrow" style="color:#dff8ff">MAT RECORDS</p><h1 style="margin:0">Business Boss AI</h1><p style="margin:.35rem 0 0">Your store-aware business assistant</p></div><div style="font-size:2.5rem">✦</div></div></div><div class="card" style="margin:0;border-radius:0 0 20px 20px;min-height:380px"><p class="small muted">${status.configured ? `Connected to ${esc(status.provider)}. Store answers follow your ${esc(me.user.role)} permissions.` : 'AI setup is not complete. Add NVIDIA_API_KEY on the server to enable live answers.'}</p><div id="ai-chat" style="display:grid;gap:.7rem;margin:1rem 0">${history.length ? history.map(x => `<div style="justify-self:${x.who === 'you' ? 'end' : 'start'};max-width:82%;padding:.8rem 1rem;border-radius:16px;background:${x.who === 'you' ? '#1167ed' : '#eef3fb'};color:${x.who === 'you' ? '#fff' : '#112'};white-space:pre-wrap">${esc(x.text)}</div>`).join('') : '<div style="padding:1rem;background:#eef3fb;border-radius:16px"><b>Hello — I am Business Boss AI.</b><br>Ask about products, stock, sales process, customer service, or business growth.</div>'}</div><form id="ai-form" class="row" style="align-items:end"><label class="grow">Ask Business Boss AI<textarea name="question" required maxlength="1600" rows="3" placeholder="For example: Which products should I reorder, and how can I improve sales?"></textarea></label><button class="primary" type="submit">Send</button></form>${!boss() ? '<p><button id="askboss">Send a question to the boss</button></p>' : '<p class="small muted">Boss: use Records, Profit, and Mailbox for protected operational reports and team decisions.</p>'}</div></section>`; onSubmit($('#ai-form'), async v => { history.push({ who: 'you', text: v.question }); render(); const box = $('#ai-chat'); box.lastElementChild?.scrollIntoView({ block: 'nearest' }); const result = await api('/api/ai/assistant', 'POST', { question: v.question }); history.push({ who: 'ai', text: result.answer }); render(); }); on('#askboss', () => { const m = modal('Question for the boss', `<form>${field('Subject', 'subject', 'required maxlength="120"')}<label>Message<textarea name="message" required maxlength="1200" rows="5"></textarea></label><button class="primary" type="submit">Send to boss</button></form>`); onSubmit(m.querySelector('form'), async v => { await api('/api/mailbox/to-boss', 'POST', v); closeModal(); toast('Your question was sent to the boss mailbox.'); }); }); };
+  const render = () => { $('main').innerHTML = `<section style="max-width:900px;margin:auto"><div style="background:linear-gradient(135deg,#123cce,#08bde8);color:#fff;border-radius:20px 20px 0 0;padding:1.3rem"><div class="row between"><div><p class="eyebrow" style="color:#dff8ff">MAT RECORDS</p><h1 style="margin:0">Business Boss AI</h1><p style="margin:.35rem 0 0">Your store-aware business assistant</p></div><div style="font-size:2.5rem">✦</div></div></div><div class="card" style="margin:0;border-radius:0 0 20px 20px;min-height:380px"><p class="small muted">${status.configured ? `Connected to ${esc(status.provider)}. Store answers follow your ${esc(me.user.role)} permissions.` : 'AI setup is not complete. Add NVIDIA_API_KEY on the server to enable live answers.'}</p><div id="ai-chat" style="display:grid;gap:.7rem;margin:1rem 0">${history.length ? history.map((x, i) => `<div style="justify-self:${x.who === 'you' ? 'end' : 'start'};max-width:82%;padding:.8rem 1rem;border-radius:16px;background:${x.who === 'you' ? '#1167ed' : '#eef3fb'};color:${x.who === 'you' ? '#fff' : '#112'};white-space:pre-wrap">${esc(x.text)}${x.who === 'ai' ? `<div><button class="link" data-speak-ai="${i}">🔊 Listen</button></div>` : ''}</div>`).join('') : '<div style="padding:1rem;background:#eef3fb;border-radius:16px"><b>Hello — I am Business Boss AI.</b><br>Ask about products, stock, sales process, customer service, or business growth.</div>'}</div><form id="ai-form" class="row" style="align-items:end"><label class="grow">Ask Business Boss AI<textarea name="question" required maxlength="1600" rows="3" placeholder="For example: Which products should I reorder, and how can I improve sales?"></textarea></label><button type="button" id="ai-mic">🎤 Speak</button><button class="primary" type="submit">Send</button></form>${boss() ? '<p><button id="store-health">Check store health and report</button></p>' : '<p><button id="askboss">Send a question to the boss</button></p>'}</div></section>`; onSubmit($('#ai-form'), async v => { history.push({ who: 'you', text: v.question }); render(); const box = $('#ai-chat'); box.lastElementChild?.scrollIntoView({ block: 'nearest' }); const result = await api('/api/ai/assistant', 'POST', { question: v.question }); history.push({ who: 'ai', text: result.answer }); render(); }); on('[data-speak-ai]', el => speakAi(history[Number(el.dataset.speakAi)]?.text || '')); on('#ai-mic', el => listenForAi($('#ai-form textarea'), el)); on('#store-health', async () => { const report = await api('/api/ai/monitor', 'POST', {}); history.push({ who: 'ai', text: `${report.summary}\n\n${report.findings.map(x => `${x.title}: ${x.detail}`).join('\n\n') || 'No high-priority issues found.'}` }); render(); }); on('#askboss', () => { const m = modal('Question for the boss', `<form>${field('Subject', 'subject', 'required maxlength="120"')}<label>Message<textarea name="message" required maxlength="1200" rows="5"></textarea></label><button class="primary" type="submit">Send to boss</button></form>`); onSubmit(m.querySelector('form'), async v => { await api('/api/mailbox/to-boss', 'POST', v); closeModal(); toast('Your question was sent to the boss mailbox.'); }); }); };
   render();
 }
 async function viewMailbox() {
@@ -840,10 +857,10 @@ async function checkCreditAlerts() {
 }
 setInterval(async () => {
   if (!me || modalOpen() || document.hidden) return;
-  try { me = await api('/api/me'); await checkDayEnd(); await checkCreditAlerts(); await checkMailbox(); await refreshActiveView(); } catch {}
+  try { me = await api('/api/me'); await checkDayEnd(); await checkCreditAlerts(); await checkMailbox(); await checkStoreHealth(); await refreshActiveView(); } catch {}
 }, 15000);
 document.addEventListener('visibilitychange', () => {
-  if (!document.hidden && me && !modalOpen()) run(async () => { me = await api('/api/me'); await checkDayEnd(); await checkCreditAlerts(); await checkMailbox(); await refreshActiveView(); });
+  if (!document.hidden && me && !modalOpen()) run(async () => { me = await api('/api/me'); await checkDayEnd(); await checkCreditAlerts(); await checkMailbox(); await checkStoreHealth(); await refreshActiveView(); });
 });
 window.addEventListener('online', () => run(async () => { connectionStatus(); await syncOfflineChanges(); await prepareOfflineData(); await refreshActiveView(); toast('Back online. Records are synchronizing automatically.'); }));
 

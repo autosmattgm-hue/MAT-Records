@@ -199,6 +199,21 @@ async function businessAssistant(ctx, question) {
   } catch { return { ai: false, answer: 'Business Boss AI is temporarily unavailable. Check the NVIDIA_API_KEY and model in the server environment, then try again.' }; }
   finally { clearTimeout(timer); }
 }
+function storeHealthReport(ctx) {
+  const since = Date.now() - 24 * 60 * 60e3;
+  const sales = mine(db.txns, ctx).filter(t => t.type === 'sale' && t.at >= since);
+  const voids = sales.filter(t => t.status === 'voided');
+  const priceOverrides = sales.flatMap(t => t.items || []).filter(i => i.priceOverridden);
+  const lowStock = mine(db.products, ctx).filter(p => !p.archived && p.stock !== null && p.stock <= (Number.isInteger(p.minStock) ? p.minStock : 5));
+  const today = businessDay(ctx.shop);
+  const overdueCredits = mine(db.credits, ctx).filter(c => c.status === 'open' && c.due < today);
+  const findings = [];
+  if (voids.length >= 3) findings.push({ level: 'review', title: 'Repeated voided sales', detail: `${voids.length} sales were voided in the last 24 hours. Review the protected audit trail and recorded reasons.` });
+  if (priceOverrides.length >= 3) findings.push({ level: 'review', title: 'Multiple price overrides', detail: `${priceOverrides.length} sale lines used an authorized changed price in the last 24 hours. Confirm discounts and approvals.` });
+  if (overdueCredits.length) findings.push({ level: 'action', title: 'Overdue credit', detail: `${overdueCredits.length} credit record${overdueCredits.length === 1 ? '' : 's'} are overdue and need follow-up.` });
+  if (lowStock.length) findings.push({ level: 'action', title: 'Low stock', detail: `${lowStock.length} product${lowStock.length === 1 ? '' : 's'} are at or below their reorder level.` });
+  return { checkedAt: Date.now(), findings, summary: findings.length ? `${findings.length} store health item${findings.length === 1 ? '' : 's'} need review.` : 'No high-priority record patterns were detected.' };
+}
 
 /* ---------- attempt limits (stops password and PIN guessing) ---------- */
 const tries = new Map();
@@ -776,6 +791,17 @@ route('POST', '/api/mailbox/to-boss', 'any', ({ ctx, b }) => {
 });
 route('GET', '/api/ai/status', 'any', () => ({ configured: Boolean(process.env.NVIDIA_API_KEY), provider: 'NVIDIA NIM', model: process.env.NVIDIA_MODEL || 'nvidia/nemotron-3.5-bolt-e4b' }));
 route('POST', '/api/ai/assistant', 'any', async ({ ctx, b }) => { const question = text(b.question, 1600); need(question, 'Ask Business Boss AI a question'); return businessAssistant(ctx, question); });
+route('GET', '/api/ai/store-health', 'boss', ({ ctx }) => storeHealthReport(ctx));
+route('POST', '/api/ai/monitor', 'boss', ({ ctx }) => {
+  const report = storeHealthReport(ctx); const fingerprint = report.findings.map(x => `${x.title}:${x.detail}`).join('|');
+  if (fingerprint && ctx.shop.lastHealthAlert !== fingerprint) {
+    ctx.shop.lastHealthAlert = fingerprint;
+    db.messages.push({ id: id(), shopId: ctx.shop.id, subject: 'Business Boss AI: store health alert', message: report.findings.map(x => `${x.title}\n${x.detail}`).join('\n\n'), target: '', recipientId: ctx.user.id, recipientName: ctx.user.name, at: Date.now(), by: 'Business Boss AI', byId: '', readBy: {} });
+    log(ctx, 'Business Boss AI sent a store health alert to the boss mailbox');
+  }
+  if (!fingerprint) ctx.shop.lastHealthAlert = '';
+  return report;
+});
 route('GET', '/api/profit', 'boss', ({ ctx, query }) => {
   const from = /^\d{4}-\d\d-\d\d$/.test(query.get('from') || '') ? query.get('from') : businessDay(ctx.shop); const to = /^\d{4}-\d\d-\d\d$/.test(query.get('to') || '') ? query.get('to') : from; need(from <= to, 'Start date must be before end date');
   const sales = mine(db.txns, ctx).filter(t => t.type === 'sale' && t.status === 'completed' && t.day >= from && t.day <= to);
