@@ -504,6 +504,16 @@ function productFields(ctx, b, old) {
   return { name, sku, price: money(b.price, 'Price'), costPrice, stock, minStock, category: text(b.category, 40), brand: text(b.brand, 60), description: text(b.description, 500), barcode };
 }
 route('GET', '/api/products', 'any', ({ ctx }) => mine(db.products, ctx).filter(p => !p.archived).map(p => publicProduct(ctx, p)));
+// Public QR lookup deliberately returns only customer-safe information. It
+// never exposes stock, cost, staff, sales, customer, or shop-management data.
+route('GET', '/api/public/products/:code', 'public', ({ params }) => {
+  const code = text(params.code, 60).toUpperCase();
+  const product = db.products.find(p => !p.archived && p.code === code);
+  need(product, 'This product code was not found', 404);
+  const shop = db.shops.find(s => s.id === product.shopId);
+  need(shop, 'This product is unavailable', 404);
+  return { business: shop.name, currency: shop.currency, name: product.name, price: product.price, description: product.description || '', brand: product.brand || '', sku: product.sku || '', photoData: product.photoData || '' };
+});
 route('POST', '/api/products', 'lead', ({ ctx, b }) => {
   need(ctx.user.role === 'boss' || ctx.shop.managerCanAdd, 'The boss has not allowed managers to add products', 403);
   const fields = productFields(ctx, b);

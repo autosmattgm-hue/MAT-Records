@@ -7,6 +7,7 @@ const store = {
 };
 let me = null, products = [], tab = 'dashboard', cart = new Map(), search = '', installEvent = null, stopCamera = null, snoozed = '', recRange = null, offlineScope = '', offlineUnlocked = false, lastCreditAlert = 0, creditAlarmTimer = null, mailAlarmTimer = null, lastMailAlert = '', autoRefreshing = false;
 let pendingScan = new URLSearchParams(location.search).get('p');
+const publicProductCode = new URLSearchParams(location.search).get('product');
 const money = c => esc(Docs.fmt(me.shop, c));
 const boss = () => me.user.role === 'boss';
 const lead = () => me.user.role !== 'worker';
@@ -222,6 +223,7 @@ function showStorageSetup(details = {}) {
 
 /* ---------- app shell ---------- */
 async function boot() {
+  if (publicProductCode) return showPublicProduct(publicProductCode);
   try { me = await api('/api/me'); }
   catch (e) {
     me = null;
@@ -244,6 +246,15 @@ async function boot() {
   if (pendingScan) { const code = pendingScan; pendingScan = null; history.replaceState(null, '', '/'); found(code); }
   else { checkDayEnd(); checkCreditAlerts(); checkMailbox(); }
   if (navigator.onLine && downloaded) toast('Offline data is ready on this device.');
+}
+async function showPublicProduct(code) {
+  $('#app').innerHTML = '<div class="center"><p class="muted">Looking up product…</p></div>';
+  try {
+    const res = await fetch(`/api/public/products/${encodeURIComponent(code)}`); const product = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(product.error || 'This product is unavailable');
+    document.title = `${product.name} — ${product.business}`;
+    $('#app').innerHTML = `<main style="max-width:560px;margin:3rem auto;padding:1rem"><section class="card" style="text-align:center"><p class="eyebrow">${esc(product.business)}</p>${product.photoData ? `<img src="${esc(product.photoData)}" alt="${esc(product.name)}" style="width:min(100%,340px);max-height:320px;object-fit:contain;border-radius:14px">` : '<div class="pic" style="margin:0 auto;font-size:2rem">Product</div>'}<h1>${esc(product.name)}</h1>${product.brand ? `<p class="muted">${esc(product.brand)}</p>` : ''}<p class="price" style="font-size:2rem">${esc(Docs.fmt({ currency: product.currency }, product.price))}</p>${product.description ? `<p style="white-space:pre-wrap">${esc(product.description)}</p>` : ''}<p class="small muted">Price and product information only. This page cannot access business records, staff, customers, or shop controls.</p></section></main>`;
+  } catch (e) { $('#app').innerHTML = `<main class="center"><h1>Product unavailable</h1><p class="muted">${esc(e.message)}</p></main>`; }
 }
 function shell() {
   const tabs = [['dashboard', 'Home'], ['sell', 'New sale'], ['open', 'Invoices & pending'], ['receipts', 'Receipts'], ['products', 'Products'], ...(lead() ? [['customers', 'Customers']] : []),
@@ -616,7 +627,7 @@ function productForm(p) {
   on('#delp', async () => { if (confirm(`Delete "${p.name}"? Past records stay.`)) { await api(`/api/products/${p.id}`, 'DELETE', {}); closeModal(); cart.delete(p.id); await go('products'); } }, m);
 }
 function labels(list) {
-  const html = (p) => `<div class="label">${Docs.qrSvg(`${location.origin}/?p=${p.code}`)}<b>${esc(p.name)}</b><br>${money(p.price)}<br>${esc(p.code)}</div>`;
+  const html = (p) => `<div class="label">${Docs.qrSvg(`${location.origin}/?product=${encodeURIComponent(p.code)}`)}<b>${esc(p.name)}</b><br>${money(p.price)}<br>${esc(p.code)}</div>`;
   const m = modal('QR labels', `<label>Copies of each label<input id="copies" type="number" min="1" max="100" value="1"></label>
     <p class="small muted">The price on a printed label does not update. Reprint the label after a price change. Scanning always shows the current price.</p>
     <div class="row"><button class="primary" id="printlabels">Print labels</button></div><div class="labels" style="margin-top:.8rem">${list.map(html).join('')}</div>`);
